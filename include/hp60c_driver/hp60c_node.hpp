@@ -176,6 +176,8 @@ private:
   std::set<std::pair<std::uint32_t, std::int64_t>> refused_;   // logged once each
   bool controls_declared_{false};
   ExposureMode exposure_mode_{ExposureMode::kAuto};
+  // The connected camera's exposure time cannot be set: only auto is possible.
+  std::atomic<bool> exposure_fixed_{false};
   AutoExposure ae_;
   bool ae_active_{false};
   bool ae_has_gain_{false};

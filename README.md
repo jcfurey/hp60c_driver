@@ -99,9 +99,26 @@ The node writes switches before the values they gate: the camera refuses
 while auto white balance is on. A refused write is logged once and the stream
 goes on. `/diagnostics` shows the exposure mode, the exposure and gain in use (read
 back once a second, so the camera's own AE can be watched too) and, in software
-mode, the measured brightness. *Which controls the HP60C actually offers over
-UVC has not been checked on hardware yet: the startup log lists them.* Exposure
-of the depth (IR) sensor is not a UVC control and is out of reach for now.
+mode, the measured brightness. Exposure of the depth (IR) sensor is not a UVC
+control and is out of reach for now.
+
+**What the HP60C offers** (checked on the camera, 2026-12-05). Two controls and
+nothing else: an exposure mode with the entries Auto and Shutter Priority, and
+an exposure time (625..160000, default 40000). No gain, no white balance, no
+picture controls. The exposure time cannot be used:
+
+- The kernel accepts an exposure time only in a Manual mode, which the camera
+  does not have. In Shutter Priority the write fails with "Permission denied".
+- The camera ignores it anyway. Sent directly over USB in Shutter Priority it
+  reads back as set, but the picture and the 25 fps frame rate are the same at
+  625 and at 160000, also when the stream is restarted in between.
+
+So on this camera `color.exposure_mode` is `auto` only. The node says so when it
+connects, declares no `color.exposure_us`, refuses `manual` and `software`, and
+reports no exposure value on `/diagnostics`. `manual` and `software` are kept
+for a camera or firmware that has the controls. The camera's own exposure does
+not brighten a dim room: a room lit by a television comes out at a median of 5
+to 20 of 255.
 
 **CUDA backend (optional).** Where a CUDA compiler is found at build time (e.g.
 JetPack's `/usr/local/cuda`), depth unpacking and registration can run on the
