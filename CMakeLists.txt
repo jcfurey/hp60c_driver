@@ -50,6 +50,7 @@ pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 # exposure: no ROS, so their unit tests need neither a camera nor rclcpp.
 add_library(hp60c_frame STATIC
   src/frame.cpp
+  src/colour.cpp
   src/depth_filter.cpp
   src/camera_controls.cpp
   src/auto_exposure.cpp)
@@ -57,6 +58,7 @@ set_target_properties(hp60c_frame PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hp60c_frame PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
+target_link_libraries(hp60c_frame PUBLIC PkgConfig::TURBOJPEG)
 
 if(HP60C_CUDA)
   add_library(hp60c_cuda STATIC src/cuda_registrar.cu)
@@ -99,6 +101,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_frame test/test_frame.cpp)
   target_link_libraries(test_frame hp60c_frame)
+  ament_add_gtest(test_colour test/test_colour.cpp)
+  target_link_libraries(test_colour hp60c_frame PkgConfig::TURBOJPEG)
   ament_add_gtest(test_depth_filter test/test_depth_filter.cpp)
   target_link_libraries(test_depth_filter hp60c_frame)
   ament_add_gtest(test_camera_controls test/test_camera_controls.cpp)

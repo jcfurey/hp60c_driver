@@ -15,7 +15,6 @@
 #include "hp60c_driver/hp60c_node.hpp"
 
 #include <time.h>
-#include <turbojpeg.h>
 
 #include <algorithm>
 #include <chrono>
@@ -168,13 +167,8 @@ Hp60cNode::Hp60cNode(const rclcpp::NodeOptions & options)
   tf_static_pub_ = create_publisher<tf2_msgs::msg::TFMessage>(
     "/tf_static", rclcpp::QoS(1).reliable().transient_local());
 
-  tj_ = tjInitDecompress();
-  if (!tj_) {
-    throw std::runtime_error("tjInitDecompress failed");
-  }
   depth_mm_.resize(static_cast<std::size_t>(kWidth) * kHeight);
   filtered_mm_.resize(depth_mm_.size());
-  luma_.resize(static_cast<std::size_t>(kWidth / 8) * (kHeight / 8));
   apply_filter_settings();
 
   const bool use_cuda = get_parameter("use_cuda").as_bool();
@@ -214,9 +208,6 @@ Hp60cNode::~Hp60cNode()
   stop_ = true;
   if (worker_.joinable()) {
     worker_.join();
-  }
-  if (tj_) {
-    tjDestroy(tj_);
   }
 }
 
@@ -719,8 +710,12 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
     msg->header.stamp = stamp;
     msg->header.frame_id = color_frame_;
     msg->format = "jpeg";
-    msg->data.assign(f.jpeg, f.jpeg + f.jpeg_len);
-    color_jpeg_pub_->publish(std::move(msg));
+    if (colour_.upright_jpeg(f.jpeg, f.jpeg_len, msg->data)) {
+      color_jpeg_pub_->publish(std::move(msg));
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "JPEG flip failed: %s", colour_.error().c_str());
+    }
   }
   if (color_pub_->get_subscription_count() > 0) {
     auto msg = std::make_unique<Image>();
@@ -731,14 +726,11 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
     msg->encoding = "rgb8";
     msg->step = kWidth * 3;
     msg->data.resize(static_cast<std::size_t>(msg->step) * kHeight);
-    if (tjDecompress2(
-        tj_, f.jpeg, static_cast<unsigned long>(f.jpeg_len),   // NOLINT(runtime/int)
-        msg->data.data(), kWidth, 0, kHeight, TJPF_RGB, TJFLAG_FASTDCT) != 0)
-    {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", tjGetErrorStr2(tj_));
-    } else {
+    if (colour_.decode_rgb(f.jpeg, f.jpeg_len, msg->data.data())) {
       color_pub_->publish(std::move(msg));
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", colour_.error().c_str());
     }
   }
   publish_info(color_info_pub_, f.calib.colour, color_frame_, stamp);
@@ -779,31 +771,10 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
   }
 }
 
-// Mean luma of a 1/8-scale greyscale decode: libjpeg-turbo then uses only each
-// 8x8 block's DC term and skips colour conversion. Huffman decoding remains, so
-// it costs about 60% of a full decode (0.7 vs 1.2 ms for a 60 KB frame on x86).
-bool Hp60cNode::mean_luma(const FrameView & f, double & out)
-{
-  constexpr int w = kWidth / 8;
-  constexpr int h = kHeight / 8;
-  if (tjDecompress2(
-      tj_, f.jpeg, static_cast<unsigned long>(f.jpeg_len),   // NOLINT(runtime/int)
-      luma_.data(), w, 0, h, TJPF_GRAY, TJFLAG_FASTDCT) != 0)
-  {
-    return false;
-  }
-  std::uint64_t sum = 0;
-  for (const std::uint8_t v : luma_) {
-    sum += v;
-  }
-  out = static_cast<double>(sum) / static_cast<double>(luma_.size());
-  return true;
-}
-
 void Hp60cNode::run_software_ae(V4l2Capture & cap, const FrameView & f)
 {
   double luma = 0.0;
-  if (!mean_luma(f, luma)) {
+  if (!colour_.mean_luma(f.jpeg, f.jpeg_len, luma)) {
     return;
   }
   if (ae_.update(luma)) {

@@ -55,6 +55,7 @@
 #include "diagnostic_updater/update_functions.hpp"
 #include "hp60c_driver/auto_exposure.hpp"
 #include "hp60c_driver/camera_controls.hpp"
+#include "hp60c_driver/colour.hpp"
 #include "hp60c_driver/depth_filter.hpp"
 #include "hp60c_driver/frame.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -129,7 +130,6 @@ private:
   void on_frame(V4l2Capture & cap, const CapturedFrame & frame);
   rclcpp::Time capture_stamp(const CapturedFrame & frame);
   void run_software_ae(V4l2Capture & cap, const FrameView & f);
-  bool mean_luma(const FrameView & f, double & out);
   void sample_exposure(V4l2Capture & cap);
   void compute_depth(const FrameView & f, DepthOut & o);
   void run_filter(const FrameView & f, const std::uint16_t * mm, DepthOut & o);
@@ -164,9 +164,8 @@ private:
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_handle_;
 
   // Worker-thread state.
-  void * tj_{nullptr};   // tjhandle
+  ColourCodec colour_;
   std::vector<std::uint16_t> depth_mm_, filtered_mm_;
-  std::vector<std::uint8_t> luma_;
   bool filter_enabled_{true};
   DepthFilterParams filter_params_;
   std::unique_ptr<DepthFilter> filter_;
