@@ -29,6 +29,22 @@
         min_gain: -1                  # -1: the camera's minimum
         max_gain: -1                  # -1: the camera's maximum; = min_gain: no auto gain
 
+      # Brightening done by the driver on the decoded picture: what there is for
+      # a camera that exposes too dark and cannot be told otherwise. It
+      # amplifies an 8-bit JPEG, so noise and blocks grow with the gain.
+      # disabled: the camera's picture as it is
+      # manual:   gain as set below
+      # auto:     the gain that brings the mean brightness to target_brightness
+      digital:
+        mode: disabled
+        gain: 1.0                     # manual; on linear light, 2.0 is one stop
+        target_brightness: 90.0       # auto; mean, 0-255
+        max_gain: 32.0                # auto; the most it uses
+        gamma: 1.0                    # manual and auto; above 1 lifts shadows
+        red_gain: 1.0                 # manual and auto; white balance
+        blue_gain: 1.0
+        jpeg_quality: 90              # compressed topic, while the picture is changed
+
       # The camera's own UVC controls become parameters when it first connects,
       # with its ranges and its current values as defaults; the node logs them
       # all at startup. Set any of them here to apply it on every (re)connect:

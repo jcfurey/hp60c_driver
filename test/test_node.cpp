@@ -110,6 +110,26 @@ TEST_F(NodeTest, ValidatesExposureMode)
   EXPECT_EQ(node->get_parameter("color.exposure_mode").as_string(), "manual");
 }
 
+TEST_F(NodeTest, ValidatesDigitalBrightening)
+{
+  const auto node = make();
+  EXPECT_EQ(node->get_parameter("color.digital.mode").as_string(), "disabled");
+  EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("color.digital.mode", "auto")).successful);
+  EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("color.digital.mode", "manual")).successful);
+  const auto bad = node->set_parameter(rclcpp::Parameter("color.digital.mode", "bright"));
+  EXPECT_FALSE(bad.successful);
+  EXPECT_NE(bad.reason.find("disabled, manual or auto"), std::string::npos);
+  EXPECT_EQ(node->get_parameter("color.digital.mode").as_string(), "manual");
+  EXPECT_TRUE(
+    node->set_parameter(rclcpp::Parameter("color.digital.mode", "disabled")).successful);
+  EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("color.digital.gain", 8.0)).successful);
+  EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("color.digital.gain", 0.5)).successful);
+  EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("color.digital.max_gain", 100.0)).successful);
+  EXPECT_FALSE(
+    node->set_parameter(rclcpp::Parameter("color.digital.jpeg_quality", int64_t{10})).successful);
+  EXPECT_THROW(make({rclcpp::Parameter("color.digital.mode", "bright")}), std::exception);
+}
+
 TEST_F(NodeTest, RejectsAnInvalidStartupValue)
 {
   EXPECT_THROW(

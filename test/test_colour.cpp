@@ -142,6 +142,49 @@ TEST(Colour, UprightJpegMatchesTheDecode)
   EXPECT_LE(worst_difference(plain_decode(upright), rgb), 6);
 }
 
+TEST(Colour, EncodesAnUprightPicture)
+{
+  // What the driver publishes after changing the picture: upright, like the
+  // flipped camera JPEG, and close to what went in.
+  const auto rgb = scene();
+  hp::ColourCodec codec;
+  std::vector<std::uint8_t> jpeg;
+  ASSERT_TRUE(codec.encode_jpeg(rgb.data(), 95, jpeg)) << codec.error();
+  ASSERT_GT(jpeg.size(), 4u);
+  EXPECT_EQ(jpeg[0], 0xFF);
+  EXPECT_EQ(jpeg[1], 0xD8);
+  const auto back = plain_decode(jpeg);
+  ASSERT_EQ(back.size(), rgb.size());
+  long worst = 0, total = 0;   // NOLINT(runtime/int)
+  for (std::size_t i = 0; i < rgb.size(); ++i) {
+    const long d = std::labs(static_cast<long>(back[i]) - rgb[i]);   // NOLINT(runtime/int)
+    worst = std::max(worst, d);
+    total += d;
+  }
+  EXPECT_LT(static_cast<double>(total) / rgb.size(), 4.0);
+
+  std::vector<std::uint8_t> smaller;
+  ASSERT_TRUE(codec.encode_jpeg(rgb.data(), 50, smaller));
+  EXPECT_LT(smaller.size(), jpeg.size());
+}
+
+TEST(Colour, SmallLumaIsAnEighthScalePicture)
+{
+  const auto jpeg = camera_jpeg(scene());
+  hp::ColourCodec codec;
+  const auto * luma = codec.small_luma(jpeg.data(), jpeg.size());
+  ASSERT_NE(luma, nullptr) << codec.error();
+  EXPECT_EQ(luma->size(), static_cast<std::size_t>(kW / 8) * (kH / 8));
+  double mean = 0.0, sum = 0.0;
+  ASSERT_TRUE(codec.mean_luma(jpeg.data(), jpeg.size(), mean));
+  for (const auto v : *luma) {
+    sum += v;
+  }
+  EXPECT_DOUBLE_EQ(mean, sum / luma->size());
+  const std::vector<std::uint8_t> junk(100, 7);
+  EXPECT_EQ(codec.small_luma(junk.data(), junk.size()), nullptr);
+}
+
 TEST(Colour, MeanLumaIgnoresOrientation)
 {
   const auto jpeg = camera_jpeg(scene());

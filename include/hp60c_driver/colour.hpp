@@ -41,10 +41,18 @@ public:
   // coefficients, so nothing is decoded to pixels and no quality is lost.
   bool upright_jpeg(const std::uint8_t * jpeg, std::size_t len, std::vector<std::uint8_t> & out);
 
-  // Mean luma (0-255) of a 1/8-scale greyscale decode: libjpeg-turbo then uses
-  // only each 8x8 block's DC term and skips colour conversion. Huffman decoding
-  // remains, so it costs about 60% of a full decode (0.7 vs 1.2 ms for a 60 KB
-  // frame on x86).
+  // An upright RGB picture (kWidth x kHeight) as a JPEG, 4:2:2 like the
+  // camera's own. For a picture the driver has changed (colour_adjust.hpp).
+  bool encode_jpeg(const std::uint8_t * rgb, int quality, std::vector<std::uint8_t> & out);
+
+  // A 1/8-scale greyscale decode (kWidth/8 x kHeight/8, rows as the camera
+  // stores them), to measure brightness: libjpeg-turbo then uses only each 8x8
+  // block's DC term and skips colour conversion. Huffman decoding remains, so
+  // it costs about 60% of a full decode (0.7 vs 1.2 ms for a 60 KB frame on
+  // x86). Null on failure; valid until the next call on this object.
+  const std::vector<std::uint8_t> * small_luma(const std::uint8_t * jpeg, std::size_t len);
+
+  // Mean luma (0-255) of that decode.
   bool mean_luma(const std::uint8_t * jpeg, std::size_t len, double & out);
 
   // Why the last call failed.
@@ -53,7 +61,8 @@ public:
 private:
   void * decoder_{nullptr};       // tjhandle
   void * transformer_{nullptr};   // tjhandle
-  void * failed_{nullptr};        // whichever of the two failed last
+  void * encoder_{nullptr};       // tjhandle
+  void * failed_{nullptr};        // whichever of them failed last
   std::vector<std::uint8_t> luma_;
   std::vector<std::uint8_t> scratch_;
 };
