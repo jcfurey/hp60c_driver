@@ -67,7 +67,7 @@ The stream itself is started the ordinary UVC way: probe and commit on interface
   The version read (0x27) sent as a vendor request, or to a recipient other
   than the interface, came back with stale bytes, a stall or nothing, and after
   a few of those the camera stopped answering and left the bus. The kernel's
-  retries and switching the hub port off and on did not bring it back; it
-  re-enumerated about five minutes later.
+  retries and switching the hub port off and on did not bring it back; the
+  cable had to be unplugged and plugged in again.
 - **Do not raise the unknown numbers.** `80` and `60` could be anything,
   including the power of the infrared projector.
