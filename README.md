@@ -228,6 +228,9 @@ The camera itself emits ~24.8 fps. About 1 frame in 5 is lost below the driver
   simulated cameras, and run end to end against an emulated UVC device. The
   HP60C turned out to offer none of them (above).
 - **Digital brightening**: unit-tested, and run on the HP60C.
+- **The camera's other video modes** are described in `docs/FRAME_FORMAT.md`:
+  two with a smaller depth image, and one that carries infrared pictures and a
+  1920x1080 colour picture instead of depth. The node uses none of them yet.
 
 Next: move the depth filter onto the GPU too. JPEG decode stays on the CPU: the Orin Nano
 has no hardware JPEG engine, and nvJPEG would still Huffman-decode on the CPU.
