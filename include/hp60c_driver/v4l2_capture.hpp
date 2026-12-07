@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // Minimal V4L2 streaming capture (mmap buffers) for the HP60C's composite
-// 640x642 MJPG mode, plus the camera's UVC controls. Plain kernel uvcvideo: no
-// libusb, no vendor library.
+// modes, plus the camera's UVC controls. Plain kernel uvcvideo: no libusb, no
+// vendor library.
 
 #ifndef HP60C_DRIVER__V4L2_CAPTURE_HPP_
 #define HP60C_DRIVER__V4L2_CAPTURE_HPP_
@@ -35,6 +35,10 @@ namespace hp60c_driver
 // the camera (the vendor SDK does this); re-enumerating the USB device fixes it.
 std::string find_video_device(std::uint16_t vid, std::uint16_t pid);
 
+// What the camera calls the stream's format. Neither is what a buffer holds
+// (docs/FRAME_FORMAT.md).
+enum class PixelFormat {kMjpeg, kYuyv};
+
 // One dequeued buffer. `data` is only valid inside the grab() callback.
 struct CapturedFrame
 {
@@ -52,7 +56,9 @@ struct CapturedFrame
 class V4l2Capture
 {
 public:
-  V4l2Capture(const std::string & device, int width, int height, unsigned buffer_count = 4);
+  V4l2Capture(
+    const std::string & device, int width, int height,
+    PixelFormat format = PixelFormat::kMjpeg, unsigned buffer_count = 4);
   ~V4l2Capture();
   V4l2Capture(const V4l2Capture &) = delete;
   V4l2Capture & operator=(const V4l2Capture &) = delete;

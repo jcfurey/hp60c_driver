@@ -109,8 +109,9 @@ std::string find_video_device(std::uint16_t vid, std::uint16_t pid)
 }
 
 V4l2Capture::V4l2Capture(
-  const std::string & device, int width, int height, unsigned buffer_count)
+  const std::string & device, int width, int height, PixelFormat format, unsigned buffer_count)
 {
+  const __u32 fourcc = format == PixelFormat::kYuyv ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_MJPEG;
   fd_ = ::open(device.c_str(), O_RDWR | O_NONBLOCK);
   if (fd_ < 0) {
     fail("open " + device);
@@ -120,17 +121,19 @@ V4l2Capture::V4l2Capture(
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fmt.fmt.pix.width = static_cast<__u32>(width);
     fmt.fmt.pix.height = static_cast<__u32>(height);
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    fmt.fmt.pix.pixelformat = fourcc;
     fmt.fmt.pix.field = V4L2_FIELD_ANY;
     if (xioctl(fd_, VIDIOC_S_FMT, &fmt) < 0) {
       fail("VIDIOC_S_FMT");
     }
     if (fmt.fmt.pix.width != static_cast<__u32>(width) ||
       fmt.fmt.pix.height != static_cast<__u32>(height) ||
-      fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG)
+      fmt.fmt.pix.pixelformat != fourcc)
     {
       errno = EINVAL;
-      fail("camera refused MJPG " + std::to_string(width) + "x" + std::to_string(height));
+      fail(
+        std::string("camera refused ") + (format == PixelFormat::kYuyv ? "YUYV " : "MJPG ") +
+        std::to_string(width) + "x" + std::to_string(height));
     }
 
     v4l2_requestbuffers req{};

@@ -18,11 +18,19 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "hp60c_driver/frame.hpp"
 
 namespace hp60c_driver
 {
+
+namespace
+{
+
+constexpr int kLargestSide = 8192;   // nothing the camera sends comes near
+
+}  // namespace
 
 ColourCodec::ColourCodec()
 : decoder_(tjInitDecompress()), transformer_(tjInitTransform()), encoder_(tjInitCompress())
@@ -30,9 +38,7 @@ ColourCodec::ColourCodec()
   if (!decoder_ || !transformer_ || !encoder_) {
     throw std::runtime_error("libturbojpeg could not be initialised");
   }
-  luma_.resize(static_cast<std::size_t>(kWidth / 8) * (kHeight / 8));
-  // The largest a 640x480 JPEG can be, so the transform never reallocates.
-  scratch_.resize(tjBufSize(kWidth, kHeight, TJSAMP_444));
+  reserve_scratch(kWidth, kHeight);
 }
 
 ColourCodec::~ColourCodec()
@@ -48,6 +54,20 @@ ColourCodec::~ColourCodec()
   }
 }
 
+bool ColourCodec::fail(void * handle)
+{
+  error_ = tjGetErrorStr2(handle);
+  return false;
+}
+
+void ColourCodec::reserve_scratch(int width, int height)
+{
+  const std::size_t need = tjBufSize(width, height, TJSAMP_444);   // the largest it can be
+  if (scratch_.size() < need) {
+    scratch_.resize(need);
+  }
+}
+
 bool ColourCodec::decode_rgb(const std::uint8_t * jpeg, std::size_t len, std::uint8_t * rgb)
 {
   // Bottom-up output undoes the camera's row order at no cost. The accurate
@@ -57,45 +77,72 @@ bool ColourCodec::decode_rgb(const std::uint8_t * jpeg, std::size_t len, std::ui
       decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
       rgb, kWidth, 0, kHeight, TJPF_RGB, TJFLAG_ACCURATEDCT | TJFLAG_BOTTOMUP) != 0)
   {
-    failed_ = decoder_;
+    return fail(decoder_);
+  }
+  return true;
+}
+
+bool ColourCodec::decode_upright(
+  const std::uint8_t * jpeg, std::size_t len, int width, int height, std::uint8_t * rgb)
+{
+  int w = 0, h = 0, subsamp = 0, colourspace = 0;
+  if (tjDecompressHeader3(
+      decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
+      &w, &h, &subsamp, &colourspace) != 0)
+  {
+    return fail(decoder_);
+  }
+  if (w != width || h != height) {
+    error_ = "JPEG is " + std::to_string(w) + "x" + std::to_string(h) + ", not " +
+      std::to_string(width) + "x" + std::to_string(height);
     return false;
+  }
+  if (tjDecompress2(
+      decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
+      rgb, width, 0, height, TJPF_RGB, TJFLAG_ACCURATEDCT) != 0)
+  {
+    return fail(decoder_);
   }
   return true;
 }
 
 bool ColourCodec::upright_jpeg(
-  const std::uint8_t * jpeg, std::size_t len, std::vector<std::uint8_t> & out)
+  const std::uint8_t * jpeg, std::size_t len, std::vector<std::uint8_t> & out, Stored stored)
 {
-  tjtransform flip;
-  std::memset(&flip, 0, sizeof(flip));
-  flip.op = TJXOP_VFLIP;
-  // Fail rather than leave a partial block at the edge unflipped. 640x480 in
-  // 4:2:2 is a whole number of blocks, so the camera's frames never hit this.
-  flip.options = TJXOPT_PERFECT;
+  tjtransform turn;
+  std::memset(&turn, 0, sizeof(turn));
+  if (stored == Stored::kTransposed) {
+    turn.op = TJXOP_TRANSPOSE;   // exact at any size
+    reserve_scratch(kBigWidth, kBigHeight);
+  } else {
+    turn.op = TJXOP_VFLIP;
+    // Fail rather than leave a partial block at the edge unflipped. 640x480 in
+    // 4:2:2 is a whole number of blocks, so the camera's frames never hit this.
+    turn.options = TJXOPT_PERFECT;
+  }
   unsigned char * dst = scratch_.data();
   unsigned long size = static_cast<unsigned long>(scratch_.size());   // NOLINT(runtime/int)
   if (tjTransform(
       transformer_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
-      1, &dst, &size, &flip, TJFLAG_NOREALLOC) != 0)
+      1, &dst, &size, &turn, TJFLAG_NOREALLOC) != 0)
   {
-    failed_ = transformer_;
-    return false;
+    return fail(transformer_);
   }
   out.assign(dst, dst + size);
   return true;
 }
 
 bool ColourCodec::encode_jpeg(
-  const std::uint8_t * rgb, int quality, std::vector<std::uint8_t> & out)
+  const std::uint8_t * rgb, int width, int height, int quality, std::vector<std::uint8_t> & out)
 {
+  reserve_scratch(width, height);
   unsigned char * dst = scratch_.data();
   unsigned long size = static_cast<unsigned long>(scratch_.size());   // NOLINT(runtime/int)
   if (tjCompress2(
-      encoder_, rgb, kWidth, 0, kHeight, TJPF_RGB, &dst, &size, TJSAMP_422, quality,
+      encoder_, rgb, width, 0, height, TJPF_RGB, &dst, &size, TJSAMP_422, quality,
       TJFLAG_NOREALLOC) != 0)
   {
-    failed_ = encoder_;
-    return false;
+    return fail(encoder_);
   }
   out.assign(dst, dst + size);
   return true;
@@ -104,11 +151,25 @@ bool ColourCodec::encode_jpeg(
 const std::vector<std::uint8_t> * ColourCodec::small_luma(
   const std::uint8_t * jpeg, std::size_t len)
 {
+  int w = 0, h = 0, subsamp = 0, colourspace = 0;
+  if (tjDecompressHeader3(
+      decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
+      &w, &h, &subsamp, &colourspace) != 0)
+  {
+    fail(decoder_);
+    return nullptr;
+  }
+  if (w < 1 || h < 1 || w > kLargestSide || h > kLargestSide) {
+    error_ = "JPEG is " + std::to_string(w) + "x" + std::to_string(h);
+    return nullptr;
+  }
+  const int small_w = (w + 7) / 8, small_h = (h + 7) / 8;
+  luma_.resize(static_cast<std::size_t>(small_w) * small_h);
   if (tjDecompress2(
       decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
-      luma_.data(), kWidth / 8, 0, kHeight / 8, TJPF_GRAY, TJFLAG_FASTDCT) != 0)
+      luma_.data(), small_w, 0, small_h, TJPF_GRAY, TJFLAG_FASTDCT) != 0)
   {
-    failed_ = decoder_;
+    fail(decoder_);
     return nullptr;
   }
   return &luma_;
@@ -129,7 +190,7 @@ bool ColourCodec::mean_luma(const std::uint8_t * jpeg, std::size_t len, double &
 
 std::string ColourCodec::error() const
 {
-  return failed_ ? tjGetErrorStr2(failed_) : "";
+  return error_;
 }
 
 }  // namespace hp60c_driver

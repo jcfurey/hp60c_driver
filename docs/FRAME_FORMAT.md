@@ -188,6 +188,8 @@ Format negotiation and stream start succeed and then nothing arrives: in 6 s
 
 ### 1280x1040 "YUYV"
 
+The node streams this mode when `stream_mode` is `infrared`.
+
 Not YUYV video. Every buffer is 2,662,400 bytes (1280 x 1040 x 2) and arrives
 9.85 times a second (80 buffers in 8.1 s; the intervals ran from 90 to 117 ms).
 Layout:
@@ -243,7 +245,10 @@ rectangle in both.
 - The pictures are not new in every buffer: 35 new pairs in 80 buffers (4.4 a
   second), in runs of 1 to 5 buffers carrying the same pair. Between new
   pairs the time steps by a whole number of sensor frames (2, 8 and 10 were
-  seen).
+  seen). Through the node later the same day the pattern held for seconds at
+  a time: four new pictures every 12 or 14 sensor frames (7 to 8 a second),
+  either as four consecutive frames and then a gap of 9, or as two pairs 5
+  and 7 frames apart.
 
 **The constant blocks.** After the time, the rest of each block was the same
 in every buffer and in two streams started ten minutes apart, except a 32-bit

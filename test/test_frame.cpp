@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -94,7 +95,113 @@ std::vector<std::uint8_t> make_buffer(bool poison_depth_with_eoi = false)
   return b;
 }
 
+// Stored infrared value at stored (row, col) of picture k: 10 bits in the top
+// of 16.
+std::uint16_t stored_infrared(int k, int row, int col)
+{
+  return static_cast<std::uint16_t>(((row * 5 + col * 11 + k * 101) % 1024) << 6);
+}
+
+constexpr std::uint64_t kFirstTime = 8000040320ull;    // the first picture is the later one
+constexpr std::uint64_t kSecondTime = 8000000000ull;
+
+// A buffer of the 1280x1040 mode. What the format leaves unexplained is filled
+// with a byte that is neither zero nor part of a JPEG marker.
+std::vector<std::uint8_t> make_raw_buffer()
+{
+  std::vector<std::uint8_t> b(hp::kRawBufferBytes, 0xA5);
+  const auto jpeg = fake_jpeg();
+  std::copy(jpeg.begin(), jpeg.end(), b.begin());
+  for (int k = 0; k < 2; ++k) {
+    std::uint8_t * p = b.data() + hp::kRawJpegSlotBytes + 2 * k * hp::kInfraredBytes;
+    for (int row = 0; row < 640; ++row) {
+      for (int col = 0; col < 480; ++col) {
+        const std::uint16_t v = stored_infrared(k, row, col);
+        *p++ = static_cast<std::uint8_t>(v & 0xFF);
+        *p++ = static_cast<std::uint8_t>(v >> 8);
+      }
+    }
+    const std::uint64_t t = k == 0 ? kFirstTime : kSecondTime;
+    std::memcpy(p, &t, sizeof t);   // p is now at the block after the picture
+  }
+  return b;
+}
+
 }  // namespace
+
+TEST(RawFrame, ParsesLayout)
+{
+  const auto b = make_raw_buffer();
+  ASSERT_EQ(b.size(), 2662400u);
+  const auto f = hp::parse_raw_frame(b.data(), b.size());
+  EXPECT_EQ(f.jpeg, b.data());
+  EXPECT_EQ(f.jpeg_len, fake_jpeg().size());
+  EXPECT_EQ(f.infrared[0].raw, b.data() + 204800);
+  EXPECT_EQ(f.infrared[1].raw, b.data() + 1433600);
+  EXPECT_EQ(f.infrared[0].device_stamp_us, kFirstTime);
+  EXPECT_EQ(f.infrared[1].device_stamp_us, kSecondTime);
+}
+
+TEST(RawFrame, RejectsWhatIsNotOne)
+{
+  auto b = make_raw_buffer();
+  EXPECT_THROW(hp::parse_raw_frame(b.data(), b.size() - 1), hp::FormatError);
+  // A buffer of the depth mode is far too short.
+  const auto depth = make_buffer();
+  EXPECT_THROW(hp::parse_raw_frame(depth.data(), depth.size()), hp::FormatError);
+  b[1] = 0x00;   // no JPEG at the start
+  EXPECT_THROW(hp::parse_raw_frame(b.data(), b.size()), hp::FormatError);
+}
+
+TEST(RawFrame, JpegMustEndInsideItsSlot)
+{
+  auto b = make_raw_buffer();
+  const std::size_t eoi = fake_jpeg().size() - 2;
+  b[eoi] = 0x12;       // the end marker is gone, and the infrared picture behind
+  b[eoi + 1] = 0x34;   // the slot must not be searched for one
+  b[hp::kRawJpegSlotBytes + 10] = 0xFF;
+  b[hp::kRawJpegSlotBytes + 11] = 0xD9;
+  EXPECT_THROW(hp::parse_raw_frame(b.data(), b.size()), hp::FormatError);
+}
+
+TEST(Infrared, TurnsUprightLikeDepth)
+{
+  const auto b = make_raw_buffer();
+  const auto f = hp::parse_raw_frame(b.data(), b.size());
+  std::vector<std::uint16_t> out(640 * 480);
+  for (int k = 0; k < 2; ++k) {
+    ASSERT_TRUE(hp::infrared_upright(f.infrared[k].raw, out.data()));
+    // upright (r, c) = stored (639 - c, r), the values untouched
+    int wrong = 0;
+    for (int r = 0; r < 480; ++r) {
+      for (int c = 0; c < 640; ++c) {
+        wrong += out[r * 640 + c] != stored_infrared(k, 639 - c, r);
+      }
+    }
+    EXPECT_EQ(wrong, 0) << k;
+    EXPECT_EQ(out[0], stored_infrared(k, 639, 0));
+    EXPECT_EQ(out[479 * 640 + 639], stored_infrared(k, 0, 479));
+  }
+}
+
+TEST(Infrared, TellsWhenABlockIsNotAPicture)
+{
+  auto b = make_raw_buffer();
+  b[hp::kRawJpegSlotBytes + 2 * 12345] |= 0x01;   // a low bit no picture has
+  const auto f = hp::parse_raw_frame(b.data(), b.size());
+  std::vector<std::uint16_t> out(640 * 480);
+  EXPECT_FALSE(hp::infrared_upright(f.infrared[0].raw, out.data()));
+  EXPECT_TRUE(hp::infrared_upright(f.infrared[1].raw, out.data()));
+}
+
+TEST(RawFrame, ScalesTheColourIntrinsics)
+{
+  const auto k = hp::big_colour_intrinsics({590.25, 589.75, 332.75, 232.25});
+  EXPECT_DOUBLE_EQ(k.fx, 590.25 * 3);
+  EXPECT_DOUBLE_EQ(k.cx, 332.75 * 3);
+  EXPECT_DOUBLE_EQ(k.fy, 589.75 * 2.25);
+  EXPECT_DOUBLE_EQ(k.cy, 232.25 * 2.25);
+}
 
 TEST(Frame, ParsesLayoutAndCalibration)
 {

@@ -8,6 +8,13 @@
 #   ros2 param describe /hp60c/hp60c color.gain      # ranges, once connected
 /**:
   ros__parameters:
+    # What the camera streams; it sends either depth or infrared.
+    # depth:    colour 640x480 and depth, about 25 a second
+    # infrared: the infrared camera's pictures (ir/image_raw, about 8 a second)
+    #           and colour 1920x1080 (about 10 a second); no depth
+    # Changing it at runtime restarts the stream, which takes about 2 s.
+    stream_mode: depth
+
     filter:
       temporal: true
       temporal_alpha: 0.4             # weight of the newest frame
