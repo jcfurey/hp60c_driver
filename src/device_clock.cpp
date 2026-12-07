@@ -26,10 +26,13 @@ namespace
 // A difference this far from the estimate is a clock that was set or a camera
 // that restarted, not delay.
 constexpr std::int64_t kJumpNs = 5000000000;
+// Thirty years of running. What the camera sends is not checked data: a
+// larger number is not a time, and is cut to this so that no sum overflows.
+constexpr std::uint64_t kLongestUs = 1000000000000000;
 
 std::int64_t device_ns(std::uint64_t device_us)
 {
-  return static_cast<std::int64_t>(device_us) * 1000;
+  return static_cast<std::int64_t>(std::min(device_us, kLongestUs)) * 1000;
 }
 
 }  // namespace

@@ -69,6 +69,18 @@ TEST(DeviceClock, ForgetsOldObservations)
   EXPECT_EQ(clock.to_host_ns(4000000), true_host_ns(4000000) + 50 * kMs);
 }
 
+TEST(DeviceClock, SurvivesANumberThatIsNoTime)
+{
+  DeviceClock clock;
+  clock.observe(7000000, true_host_ns(7000000) + 4 * kMs);
+  const std::int64_t host = true_host_ns(7100000);
+  clock.observe(0xFFFFFFFFFFFFFFFFull, host);   // bytes that were not a time
+  clock.to_host_ns(0xFFFFFFFFFFFFFFFFull);
+  // The next real time is believed again.
+  clock.observe(7200000, true_host_ns(7200000) + 6 * kMs);
+  EXPECT_EQ(clock.to_host_ns(7200000), true_host_ns(7200000) + 6 * kMs);
+}
+
 TEST(DeviceClock, StartsAgainWhenTheCameraDoes)
 {
   DeviceClock clock;
