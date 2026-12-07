@@ -10,8 +10,10 @@ It exists to replace the vendor `ascamera` package, which wraps closed prebuilt
 
 This repository must contain **no vendor source and no vendor binaries**, and no
 code derived from disassembling them. Implementations are written only from
-observed device behaviour (USB descriptors, captured frames, published outputs)
-and the written specification in `docs/`. Interoperability research notes live in
+observed device behaviour (USB descriptors, captured frames, published outputs,
+and the USB traffic between the camera and the maker's driver run as a black
+box) and the written specification in `docs/`. Captured frames and recordings
+of that traffic stay out of the repository. Interoperability research notes live in
 `jcfurey/jcfurey-jetson-ws` → `docs/HP60C_REVERSE_ENGINEERING.md`.
 
 ## Usage
