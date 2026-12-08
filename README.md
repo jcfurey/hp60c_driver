@@ -31,8 +31,8 @@ Topics, each computed only while someone subscribes:
 
 | Topic | Type | Notes |
 |---|---|---|
-| `color/image_raw` | Image `rgb8` 640x480 | JPEG decoded with libturbojpeg |
-| `color/image_raw/compressed` | CompressedImage `jpeg` | the camera's own JPEG, passed through with no decode |
+| `color/image_raw` | Image `rgb8` 640x480 | JPEG decoded with libturbojpeg, turned upright |
+| `color/image_raw/compressed` | CompressedImage `jpeg` | the camera's own JPEG with its rows reversed, losslessly and without decoding to pixels (about 10% of an Orin Nano core) |
 | `depth/image_raw` | Image `16UC1`, mm | depth camera frame |
 | `aligned_depth_to_color/image_raw` | Image `16UC1`, mm | registered to the colour camera |
 | `depth/image_filtered` | Image `16UC1`, mm | `depth/image_raw`, noise-filtered |

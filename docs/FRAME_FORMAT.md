@@ -33,6 +33,26 @@ after JPEG EOI    614912 B tail        depth: 614400 B image + 512 B trailer
 - Observed buffer sizes: 631–634 KB. The prefix and tail sizes were constant
   across all 15 frames examined.
 
+### Colour (the JPEG)
+
+The JPEG holds the picture **bottom row first**. Decoded as it stands it is
+mirrored top to bottom (not rotated: left and right are correct) against the
+depth image and against the calibration, whose colour intrinsics and
+extrinsics describe the upright picture. Reverse the rows; 640x480 in 4:2:2
+is a whole number of blocks, so a lossless JPEG flip works too.
+
+Established on a robot standing on a floor (2026-12-05), with the camera
+0.12 m above it:
+
+- Depth is upright: its bottom third lies within 3 cm of the floor plane, and
+  ranges along a horizontal slice match a 2D lidar at the same bearings
+  (median difference 0.15 m, against 0.48 m with left and right swapped).
+- The JPEG as it stands shows the floor in its top rows.
+- Rotating it 180° leaves text on a screen in view mirrored, and puts
+  furniture on the opposite side from the depth image.
+- With the rows reversed, the edges of the depth registered to colour fall on
+  the same objects with no visible offset.
+
 ### Depth (first 614400 bytes of the tail)
 
 - 480 wide x 640 tall, `uint16` little-endian. The image is stored **rotated**:
