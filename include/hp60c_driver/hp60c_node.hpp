@@ -56,6 +56,7 @@
 #include "hp60c_driver/auto_exposure.hpp"
 #include "hp60c_driver/camera_controls.hpp"
 #include "hp60c_driver/colour.hpp"
+#include "hp60c_driver/colour_adjust.hpp"
 #include "hp60c_driver/depth_filter.hpp"
 #include "hp60c_driver/frame.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -91,6 +92,8 @@ private:
   struct Stats
   {
     std::string device;
+    std::string digital_mode{"disabled"};
+    std::optional<double> digital_gain;   // while brightening
     bool streaming{false};
     std::string error;
     std::uint64_t frames{0};
@@ -125,6 +128,7 @@ private:
   void on_connect(V4l2Capture & cap, const std::string & dev);
   void apply_settings(V4l2Capture & cap);
   void apply_filter_settings();
+  void apply_digital_settings();
   void apply_software_ae_settings(V4l2Capture & cap, bool announce);
   bool write_control(V4l2Capture & cap, std::uint32_t id, std::int64_t value);
   void on_frame(V4l2Capture & cap, const CapturedFrame & frame);
@@ -165,6 +169,15 @@ private:
 
   // Worker-thread state.
   ColourCodec colour_;
+  // Brightening on the decoded picture (color.digital.*).
+  enum class DigitalMode {kDisabled, kManual, kAuto};
+  DigitalMode digital_mode_{DigitalMode::kDisabled};
+  DigitalSettings digital_;   // as set; in auto the gain is the driver's
+  ColourAdjust adjust_;
+  AutoDigitalGain auto_gain_;
+  AutoGainParams auto_gain_params_;
+  int jpeg_quality_{90};
+  std::vector<std::uint8_t> rgb_scratch_;
   std::vector<std::uint16_t> depth_mm_, filtered_mm_;
   bool filter_enabled_{true};
   DepthFilterParams filter_params_;

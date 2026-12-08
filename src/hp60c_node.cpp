@@ -170,6 +170,7 @@ Hp60cNode::Hp60cNode(const rclcpp::NodeOptions & options)
   depth_mm_.resize(static_cast<std::size_t>(kWidth) * kHeight);
   filtered_mm_.resize(depth_mm_.size());
   apply_filter_settings();
+  apply_digital_settings();
 
   const bool use_cuda = get_parameter("use_cuda").as_bool();
 #ifdef HP60C_WITH_CUDA
@@ -260,6 +261,38 @@ void Hp60cNode::declare_parameters()
     "lengthen exposure first and raise gain only at the exposure limit.");
   mode.additional_constraints = "auto, manual or software";
   declare_parameter<std::string>("color.exposure_mode", "auto", mode);
+
+  auto digital = param_desc(
+    "Brightening done by the driver on the decoded picture, for a camera whose own "
+    "exposure is too dark. disabled: the camera's picture as it is. manual: "
+    "color.digital.gain. auto: the gain that brings the mean brightness to "
+    "color.digital.target_brightness, up to color.digital.max_gain. It amplifies an "
+    "8-bit JPEG, so noise and blocks grow with the gain.");
+  digital.additional_constraints = "disabled, manual or auto";
+  declare_parameter<std::string>("color.digital.mode", "disabled", digital);
+  const AutoGainParams ag;
+  declare_parameter<double>(
+    "color.digital.gain", 1.0,
+    float_range("Gain on linear light in manual mode; 2.0 is one stop.", 1.0, 64.0));
+  declare_parameter<double>(
+    "color.digital.target_brightness", ag.target,
+    float_range("Mean brightness (0-255) auto mode aims for.", 10.0, 245.0));
+  declare_parameter<double>(
+    "color.digital.max_gain", ag.max_gain,
+    float_range("The most gain auto mode uses.", 1.0, 64.0));
+  declare_parameter<double>(
+    "color.digital.gamma", 1.0, float_range(
+      "Above 1 lifts shadows without clipping highlights. Used in manual and auto.", 0.5, 3.0));
+  declare_parameter<double>(
+    "color.digital.red_gain", 1.0,
+    float_range("White balance: extra gain on red. Used in manual and auto.", 0.25, 4.0));
+  declare_parameter<double>(
+    "color.digital.blue_gain", 1.0,
+    float_range("White balance: extra gain on blue. Used in manual and auto.", 0.25, 4.0));
+  declare_parameter<std::int64_t>(
+    "color.digital.jpeg_quality", 90, int_range(
+      "JPEG quality of the compressed topic while the picture is being changed (it is "
+      "then re-encoded; unchanged, it is the camera's own JPEG).", 50, 100));
   AutoExposureParams ae;
   declare_parameter<double>(
     "color.software_ae.target_brightness", ae.target,
@@ -385,6 +418,15 @@ rcl_interfaces::msg::SetParametersResult Hp60cNode::validate_parameters(
   r.successful = true;
   for (const auto & p : params) {
     const std::string & name = p.get_name();
+    if (name == "color.digital.mode") {
+      if (p.get_type() != rclcpp::ParameterType::PARAMETER_STRING ||
+        (p.as_string() != "disabled" && p.as_string() != "manual" && p.as_string() != "auto"))
+      {
+        r.successful = false;
+        r.reason = "color.digital.mode must be disabled, manual or auto";
+      }
+      continue;
+    }
     if (name == "color.exposure_mode") {
       if (p.get_type() != rclcpp::ParameterType::PARAMETER_STRING ||
         !parse_exposure_mode(p.as_string()))
@@ -514,6 +556,7 @@ void Hp60cNode::on_connect(V4l2Capture & cap, const std::string & dev)
 void Hp60cNode::apply_settings(V4l2Capture & cap)
 {
   apply_filter_settings();
+  apply_digital_settings();
 
   auto mode = parse_exposure_mode(get_parameter("color.exposure_mode").as_string())
     .value_or(ExposureMode::kAuto);
@@ -566,6 +609,41 @@ void Hp60cNode::apply_settings(V4l2Capture & cap)
     }
   }
   apply_software_ae_settings(cap, announce);
+}
+
+void Hp60cNode::apply_digital_settings()
+{
+  const std::string mode = get_parameter("color.digital.mode").as_string();
+  const DigitalMode m = mode == "auto" ? DigitalMode::kAuto :
+    mode == "manual" ? DigitalMode::kManual : DigitalMode::kDisabled;
+  digital_.gain = get_parameter("color.digital.gain").as_double();
+  digital_.gamma = get_parameter("color.digital.gamma").as_double();
+  digital_.red = get_parameter("color.digital.red_gain").as_double();
+  digital_.blue = get_parameter("color.digital.blue_gain").as_double();
+  auto_gain_params_.target = get_parameter("color.digital.target_brightness").as_double();
+  auto_gain_params_.max_gain = get_parameter("color.digital.max_gain").as_double();
+  jpeg_quality_ = static_cast<int>(get_parameter("color.digital.jpeg_quality").as_int());
+  if (m != digital_mode_) {
+    auto_gain_.reset();
+  }
+  digital_mode_ = m;
+  std::optional<double> gain;
+  if (m == DigitalMode::kDisabled) {
+    adjust_.set(DigitalSettings{});
+  } else if (m == DigitalMode::kManual) {
+    adjust_.set(digital_);
+    gain = digital_.gain;
+  } else {
+    gain = auto_gain_.gain();   // on_frame() moves it, frame by frame
+    DigitalSettings s = digital_;
+    s.gain = *gain;
+    adjust_.set(s);
+  }
+  update_stats(
+    [&mode, &gain](Stats & s) {
+      s.digital_mode = mode;
+      s.digital_gain = gain;
+    });
 }
 
 void Hp60cNode::apply_filter_settings()
@@ -733,33 +811,70 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
     tf_sent_ = true;
   }
 
-  if (color_jpeg_pub_->get_subscription_count() > 0) {
+  const bool want_jpeg = color_jpeg_pub_->get_subscription_count() > 0;
+  const bool want_rgb = color_pub_->get_subscription_count() > 0;
+  if (digital_mode_ == DigitalMode::kAuto) {
+    // On every frame, subscribed or not, so that the first picture a
+    // subscriber gets is already at the right gain.
+    if (const auto * luma = colour_.small_luma(f.jpeg, f.jpeg_len)) {
+      DigitalSettings s = digital_;
+      s.gain = auto_gain_.update(
+        LumaHistogram(luma->data(), luma->size()), s.gamma, auto_gain_params_);
+      if (!(s == adjust_.settings())) {
+        adjust_.set(s);
+        update_stats([&s](Stats & st) {st.digital_gain = s.gain;});
+      }
+    }
+  }
+  // Brightening (color.digital.*) works on the decoded picture. While it
+  // changes anything, the compressed topic is encoded from that picture
+  // rather than being the camera's own JPEG, so both topics show the same.
+  const bool changing = !adjust_.identity();
+  std::unique_ptr<Image> rgb_msg;
+  const std::uint8_t * rgb = nullptr;
+  if (want_rgb || (want_jpeg && changing)) {
+    const std::size_t pixels = static_cast<std::size_t>(kWidth) * kHeight;
+    std::uint8_t * dst = nullptr;
+    if (want_rgb) {
+      rgb_msg = std::make_unique<Image>();
+      rgb_msg->header.stamp = stamp;
+      rgb_msg->header.frame_id = color_frame_;
+      rgb_msg->width = kWidth;
+      rgb_msg->height = kHeight;
+      rgb_msg->encoding = "rgb8";
+      rgb_msg->step = kWidth * 3;
+      rgb_msg->data.resize(pixels * 3);
+      dst = rgb_msg->data.data();
+    } else {
+      rgb_scratch_.resize(pixels * 3);
+      dst = rgb_scratch_.data();
+    }
+    if (colour_.decode_rgb(f.jpeg, f.jpeg_len, dst)) {
+      adjust_.apply(dst, pixels);
+      rgb = dst;
+    } else {
+      rgb_msg.reset();
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", colour_.error().c_str());
+    }
+  }
+  if (want_jpeg && (rgb || !changing)) {
     auto msg = std::make_unique<CompressedImage>();
     msg->header.stamp = stamp;
     msg->header.frame_id = color_frame_;
     msg->format = "jpeg";
-    if (colour_.upright_jpeg(f.jpeg, f.jpeg_len, msg->data)) {
+    if (changing ? colour_.encode_jpeg(rgb, jpeg_quality_, msg->data) :
+      colour_.upright_jpeg(f.jpeg, f.jpeg_len, msg->data))
+    {
       color_jpeg_pub_->publish(std::move(msg));
     } else {
       RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "JPEG flip failed: %s", colour_.error().c_str());
+        get_logger(), *get_clock(), 5000, "JPEG %s failed: %s", changing ? "encode" : "flip",
+        colour_.error().c_str());
     }
   }
-  if (color_pub_->get_subscription_count() > 0) {
-    auto msg = std::make_unique<Image>();
-    msg->header.stamp = stamp;
-    msg->header.frame_id = color_frame_;
-    msg->width = kWidth;
-    msg->height = kHeight;
-    msg->encoding = "rgb8";
-    msg->step = kWidth * 3;
-    msg->data.resize(static_cast<std::size_t>(msg->step) * kHeight);
-    if (colour_.decode_rgb(f.jpeg, f.jpeg_len, msg->data.data())) {
-      color_pub_->publish(std::move(msg));
-    } else {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", colour_.error().c_str());
-    }
+  if (rgb_msg) {
+    color_pub_->publish(std::move(rgb_msg));
   }
   publish_info(color_info_pub_, f.calib.colour, color_frame_, stamp);
 
@@ -990,6 +1105,10 @@ void Hp60cNode::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   stat.add("Connections", s.connects);
   stat.add("Depth backend", s.backend);
   stat.add("Exposure mode", s.exposure_mode);
+  stat.add("Digital brightening", s.digital_mode);
+  if (s.digital_gain) {
+    stat.addf("Digital gain", "%.2f", *s.digital_gain);
+  }
   if (s.exposure_us) {
     stat.add("Exposure (us)", *s.exposure_us);
   }

@@ -25,9 +25,9 @@ namespace hp60c_driver
 {
 
 ColourCodec::ColourCodec()
-: decoder_(tjInitDecompress()), transformer_(tjInitTransform())
+: decoder_(tjInitDecompress()), transformer_(tjInitTransform()), encoder_(tjInitCompress())
 {
-  if (!decoder_ || !transformer_) {
+  if (!decoder_ || !transformer_ || !encoder_) {
     throw std::runtime_error("libturbojpeg could not be initialised");
   }
   luma_.resize(static_cast<std::size_t>(kWidth / 8) * (kHeight / 8));
@@ -43,14 +43,19 @@ ColourCodec::~ColourCodec()
   if (transformer_) {
     tjDestroy(transformer_);
   }
+  if (encoder_) {
+    tjDestroy(encoder_);
+  }
 }
 
 bool ColourCodec::decode_rgb(const std::uint8_t * jpeg, std::size_t len, std::uint8_t * rgb)
 {
-  // Bottom-up output undoes the camera's row order at no cost.
+  // Bottom-up output undoes the camera's row order at no cost. The accurate
+  // IDCT, not the fast one: on a dim frame the fast one comes out about 10%
+  // darker and 20% short of blue, for 0.25 ms saved.
   if (tjDecompress2(
       decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
-      rgb, kWidth, 0, kHeight, TJPF_RGB, TJFLAG_FASTDCT | TJFLAG_BOTTOMUP) != 0)
+      rgb, kWidth, 0, kHeight, TJPF_RGB, TJFLAG_ACCURATEDCT | TJFLAG_BOTTOMUP) != 0)
   {
     failed_ = decoder_;
     return false;
@@ -80,13 +85,38 @@ bool ColourCodec::upright_jpeg(
   return true;
 }
 
-bool ColourCodec::mean_luma(const std::uint8_t * jpeg, std::size_t len, double & out)
+bool ColourCodec::encode_jpeg(
+  const std::uint8_t * rgb, int quality, std::vector<std::uint8_t> & out)
+{
+  unsigned char * dst = scratch_.data();
+  unsigned long size = static_cast<unsigned long>(scratch_.size());   // NOLINT(runtime/int)
+  if (tjCompress2(
+      encoder_, rgb, kWidth, 0, kHeight, TJPF_RGB, &dst, &size, TJSAMP_422, quality,
+      TJFLAG_NOREALLOC) != 0)
+  {
+    failed_ = encoder_;
+    return false;
+  }
+  out.assign(dst, dst + size);
+  return true;
+}
+
+const std::vector<std::uint8_t> * ColourCodec::small_luma(
+  const std::uint8_t * jpeg, std::size_t len)
 {
   if (tjDecompress2(
       decoder_, jpeg, static_cast<unsigned long>(len),   // NOLINT(runtime/int)
       luma_.data(), kWidth / 8, 0, kHeight / 8, TJPF_GRAY, TJFLAG_FASTDCT) != 0)
   {
     failed_ = decoder_;
+    return nullptr;
+  }
+  return &luma_;
+}
+
+bool ColourCodec::mean_luma(const std::uint8_t * jpeg, std::size_t len, double & out)
+{
+  if (!small_luma(jpeg, len)) {
     return false;
   }
   std::uint64_t sum = 0;

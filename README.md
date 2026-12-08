@@ -10,8 +10,10 @@ It exists to replace the vendor `ascamera` package, which wraps closed prebuilt
 
 This repository must contain **no vendor source and no vendor binaries**, and no
 code derived from disassembling them. Implementations are written only from
-observed device behaviour (USB descriptors, captured frames, published outputs)
-and the written specification in `docs/`. Interoperability research notes live in
+observed device behaviour (USB descriptors, captured frames, published outputs,
+and the USB traffic between the camera and the maker's driver run as a black
+box) and the written specification in `docs/`. Captured frames and recordings
+of that traffic stay out of the repository. Interoperability research notes live in
 `jcfurey/jcfurey-jetson-ws` → `docs/HP60C_REVERSE_ENGINEERING.md`.
 
 ## Usage
@@ -24,6 +26,7 @@ colcon build --packages-select hp60c_driver
 ros2 launch hp60c_driver hp60c.launch.py            # namespace /hp60c
 ros2 launch hp60c_driver hp60c.launch.py params_file:=my_hp60c.yaml
 ros2 param set /hp60c/hp60c color.exposure_mode software   # driver AE + auto gain
+ros2 param set /hp60c/hp60c color.digital.mode auto        # brighten a dim picture
 ros2 param describe /hp60c/hp60c color.gain                 # the camera's range
 ```
 
@@ -32,7 +35,7 @@ Topics, each computed only while someone subscribes:
 | Topic | Type | Notes |
 |---|---|---|
 | `color/image_raw` | Image `rgb8` 640x480 | JPEG decoded with libturbojpeg, turned upright |
-| `color/image_raw/compressed` | CompressedImage `jpeg` | the camera's own JPEG with its rows reversed, losslessly and without decoding to pixels (about 10% of an Orin Nano core) |
+| `color/image_raw/compressed` | CompressedImage `jpeg` | the camera's own JPEG with its rows reversed, losslessly and without decoding to pixels (about 10% of an Orin Nano core); re-encoded while digital brightening changes the picture |
 | `depth/image_raw` | Image `16UC1`, mm | depth camera frame |
 | `aligned_depth_to_color/image_raw` | Image `16UC1`, mm | registered to the colour camera |
 | `depth/image_filtered` | Image `16UC1`, mm | `depth/image_raw`, noise-filtered |
@@ -56,6 +59,8 @@ Every parameter carries a description and its valid range (`ros2 param describe`
 | `color.exposure_mode` | `auto` | `auto`, `manual` or `software`; below |
 | `color.software_ae.*` | | the driver's auto exposure + auto gain; below |
 | `color.<control>` | the camera's | its UVC controls, declared when it first connects; below |
+| `color.digital.mode` | `disabled` | `disabled`, `manual` or `auto`: brightening by the driver; below |
+| `color.digital.*` | | gain, target, gamma, white balance; below |
 
 The first six are read-only (fixed at startup); `ros2 param set` on them is refused
 rather than silently ignored. Everything else applies at runtime.
@@ -118,7 +123,46 @@ connects, declares no `color.exposure_us`, refuses `manual` and `software`, and
 reports no exposure value on `/diagnostics`. `manual` and `software` are kept
 for a camera or firmware that has the controls. The camera's own exposure does
 not brighten a dim room: a room lit by a television comes out at a median of 5
-to 20 of 255.
+to 20 of 255, and one lit by two lamps at 15. The maker's own driver gets the
+same picture (a median of 5.0 against 5.3, same scene). What it sends on the
+camera's vendor channel does not touch colour exposure, and cannot be sent
+beside the kernel's UVC driver anyway (`docs/VENDOR_CONTROL.md`).
+
+**Digital brightening (off by default).** What is left is brightening the
+picture after the camera has taken it. `color.digital.mode`:
+
+- `disabled`: the camera's picture as it is.
+- `manual`: `color.digital.gain`, 1 to 64. It works on linear light (the sRGB
+  curve is undone, then put back), so 2.0 does to the tones what one more stop
+  of exposure would, and it clips at white.
+- `auto`: the gain that brings the mean brightness to
+  `color.digital.target_brightness` (90 of 255), up to `color.digital.max_gain`
+  (32). It is measured on every frame from a 1/8-scale decode, also while nobody
+  subscribes, so the first picture a subscriber gets is already right. The gain
+  moves a fifth of the way per frame, holds still within 10% of the target so
+  that a television in the room does not pump the picture, and never goes below
+  1: the camera's own picture is never darkened.
+
+In `manual` and `auto`, `color.digital.gamma` (above 1 lifts the shadows without
+clipping the highlights) and `color.digital.red_gain` / `color.digital.blue_gain`
+(white balance, which the camera does not offer) apply as well. Depth is not
+touched. `/diagnostics` shows the mode and the gain in use.
+
+This is arithmetic on an 8-bit JPEG, not sensitivity: a dim picture becomes
+visible, and so do its noise and the JPEG's blocks. In the television-lit room
+(mean 10 of 255) `auto` runs at its limit of 32 and brings the mean to 60 to 90
+depending on what is on; the picture is coarse but shows the room. While the
+picture is being changed, `color/image_raw/compressed` is encoded from the
+changed picture (`color.digital.jpeg_quality`, 90) so that both topics show the
+same thing; otherwise it stays the camera's own JPEG. Cost on the Orin Nano,
+in percent of one core (2026-12-06, 24.8 Hz delivered throughout):
+
+| subscribed | `disabled` | `auto` |
+|---|---|---|
+| nothing | 0.5% | 3% |
+| `color/image_raw` | 13% | 19% |
+| `color/image_raw/compressed` | 9.5% | 28.5% |
+| both | 21.5% | 32.5% |
 
 **CUDA backend (optional).** Where a CUDA compiler is found at build time (e.g.
 JetPack's `/usr/local/cuda`), depth unpacking and registration can run on the
@@ -181,8 +225,9 @@ The camera itself emits ~24.8 fps. About 1 frame in 5 is lost below the driver
 - **CUDA backend** for depth unpacking + registration: verified on the Orin Nano
   and an RTX 5090; roughly halves the node's CPU on the Orin.
 - **Camera controls and software auto exposure / auto gain**: unit-tested against
-  simulated cameras, and run end to end against an emulated UVC device. Not yet
-  run on the HP60C itself, so its control set is still unknown.
+  simulated cameras, and run end to end against an emulated UVC device. The
+  HP60C turned out to offer none of them (above).
+- **Digital brightening**: unit-tested, and run on the HP60C.
 
 Next: move the depth filter onto the GPU too. JPEG decode stays on the CPU: the Orin Nano
 has no hardware JPEG engine, and nvJPEG would still Huffman-decode on the CPU.
