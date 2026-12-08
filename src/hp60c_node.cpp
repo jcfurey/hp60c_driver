@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -43,13 +44,18 @@ constexpr std::uint16_t kVid = 0x3482;
 constexpr std::uint16_t kPid = 0x6723;
 constexpr int kStreamHeight = 642;   // the composite mode's nominal height
 constexpr int kSampleEvery = 20;     // frames between exposure readouts (~1 s)
+// A stream's first buffers in the infrared mode carry old data.
+constexpr int kStaleInfraredBuffers = 2;
+// The camera's clock went backwards by more than this: it restarted.
+constexpr std::uint64_t kClockRestartUs = 1000000;
 
-sensor_msgs::msg::CameraInfo make_info(const Intrinsics & k, const std::string & frame_id)
+sensor_msgs::msg::CameraInfo make_info(
+  const Intrinsics & k, const std::string & frame_id, int width, int height)
 {
   sensor_msgs::msg::CameraInfo ci;
   ci.header.frame_id = frame_id;
-  ci.width = kWidth;
-  ci.height = kHeight;
+  ci.width = static_cast<std::uint32_t>(width);
+  ci.height = static_cast<std::uint32_t>(height);
   ci.distortion_model = "plumb_bob";
   ci.d = {0.0, 0.0, 0.0, 0.0, 0.0};   // the calibration block's distortion slots are zero
   ci.k = {k.fx, 0.0, k.cx, 0.0, k.fy, k.cy, 0.0, 0.0, 1.0};
@@ -164,6 +170,9 @@ Hp60cNode::Hp60cNode(const rclcpp::NodeOptions & options)
   // Filtered depth sits beside the raw topic, sharing its camera_info.
   depth_filtered_pub_ = create_publisher<Image>("depth/image_filtered", qos, po);
   aligned_filtered_pub_ = create_publisher<Image>("aligned_depth_to_color/image_filtered", qos, po);
+  // The infrared camera is the depth camera: same frame, same intrinsics.
+  ir_pub_ = create_publisher<Image>("ir/image_raw", qos, po);
+  ir_info_pub_ = create_publisher<CameraInfo>("ir/camera_info", qos, po);
   tf_static_pub_ = create_publisher<tf2_msgs::msg::TFMessage>(
     "/tf_static", rclcpp::QoS(1).reliable().transient_local());
 
@@ -189,6 +198,7 @@ Hp60cNode::Hp60cNode(const rclcpp::NodeOptions & options)
 #endif
   stats_.backend = cuda_ ? "CUDA" : "CPU";
   stats_.exposure_mode = get_parameter("color.exposure_mode").as_string();
+  stats_.stream_mode = get_parameter("stream_mode").as_string();
 
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("HP60C (USB 3482:6723)");
@@ -239,6 +249,14 @@ void Hp60cNode::declare_parameters()
   declare_parameter<bool>(
     "use_cuda", true, read_only(
       "Unpack and register depth on the GPU, if built with CUDA and one is usable."));
+
+  auto stream = param_desc(
+    "What the camera streams; it sends either depth or infrared. depth: colour at 640x480 "
+    "and depth, about 25 times a second. infrared: the infrared camera's pictures "
+    "(ir/image_raw, about 9 a second) and colour at 1920x1080 (about 10 a second), with "
+    "no depth. Changing it restarts the stream, which takes about 2 s.");
+  stream.additional_constraints = "depth or infrared";
+  declare_parameter<std::string>("stream_mode", "depth", stream);
 
   DepthFilterParams fp;
   declare_parameter<bool>(
@@ -418,6 +436,15 @@ rcl_interfaces::msg::SetParametersResult Hp60cNode::validate_parameters(
   r.successful = true;
   for (const auto & p : params) {
     const std::string & name = p.get_name();
+    if (name == "stream_mode") {
+      if (p.get_type() != rclcpp::ParameterType::PARAMETER_STRING ||
+        (p.as_string() != "depth" && p.as_string() != "infrared"))
+      {
+        r.successful = false;
+        r.reason = "stream_mode must be depth or infrared";
+      }
+      continue;
+    }
     if (name == "color.digital.mode") {
       if (p.get_type() != rclcpp::ParameterType::PARAMETER_STRING ||
         (p.as_string() != "disabled" && p.as_string() != "manual" && p.as_string() != "auto"))
@@ -464,9 +491,39 @@ bool Hp60cNode::running()
   return !stop_ && rclcpp::ok(get_node_base_interface()->get_context());
 }
 
+Hp60cNode::StreamMode Hp60cNode::wanted_stream_mode()
+{
+  return get_parameter("stream_mode").as_string() == "infrared" ?
+         StreamMode::kInfrared : StreamMode::kDepth;
+}
+
+// The infrared stream carries no calibration, so when none is known yet the
+// depth stream is run first, for as long as it takes to give one frame.
+void Hp60cNode::read_calibration(const std::string & dev)
+{
+  RCLCPP_INFO(
+    get_logger(), "Reading the calibration from the depth stream before starting the "
+    "infrared one, which carries none");
+  V4l2Capture cap(dev, kWidth, kStreamHeight);
+  for (int tries = 0; tries < 10 && running() && !calib_; ++tries) {
+    cap.grab(
+      500, [this](const CapturedFrame & frame) {
+        try {
+          calib_ = parse_frame(frame.data, frame.size).calib;
+        } catch (const FormatError &) {
+        }
+      });
+  }
+  if (!calib_ && running()) {
+    throw std::runtime_error("the depth stream gave no frame to read the calibration from");
+  }
+}
+
 // Open the camera, stream, and on any failure retry every 2 s until shutdown.
+// A change of stream_mode ends the stream too, and the next one starts at once.
 void Hp60cNode::run()
 {
+  bool switched = false;
   while (running()) {
     const std::string dev =
       device_param_.empty() ? find_video_device(kVid, kPid) : device_param_;
@@ -486,21 +543,46 @@ void Hp60cNode::run()
       continue;
     }
     try {
-      V4l2Capture cap(dev, kWidth, kStreamHeight);
-      on_connect(cap, dev);
+      const StreamMode mode = wanted_stream_mode();
+      const bool infrared = mode == StreamMode::kInfrared;
+      if (infrared && !calib_) {
+        read_calibration(dev);
+        if (!calib_) {
+          break;   // shutting down
+        }
+      }
+      V4l2Capture cap(
+        dev, infrared ? kRawStreamWidth : kWidth, infrared ? kRawStreamHeight : kStreamHeight,
+        infrared ? PixelFormat::kYuyv : PixelFormat::kMjpeg);
+      stream_mode_ = mode;
+      on_connect(cap, dev, switched);
+      switched = false;
       int timeouts = 0;
       while (running()) {
         if (settings_dirty_.exchange(false)) {
+          if (wanted_stream_mode() != mode) {
+            switched = true;
+            settings_dirty_ = true;   // whatever else changed is applied on the new stream
+            break;
+          }
           apply_settings(cap);
         }
         const bool got = cap.grab(
-          500, [this, &cap](const CapturedFrame & frame) {on_frame(cap, frame);});
+          500, [this, &cap, infrared](const CapturedFrame & frame) {
+            if (infrared) {
+              on_raw_frame(cap, frame);
+            } else {
+              on_frame(cap, frame);
+            }
+          });
         timeouts = got ? 0 : timeouts + 1;
         if (timeouts >= 6) {
           throw std::runtime_error("no frames for 3 s");
         }
       }
     } catch (const std::exception & e) {
+      switched = false;
+      calib_.reset();   // the camera that comes back may be another one
       update_stats(
         [&e](Stats & s) {
           s.streaming = false;
@@ -522,9 +604,15 @@ void Hp60cNode::sleep_while_running(Duration d)
   }
 }
 
-void Hp60cNode::on_connect(V4l2Capture & cap, const std::string & dev)
+void Hp60cNode::on_connect(V4l2Capture & cap, const std::string & dev, bool switched)
 {
-  RCLCPP_INFO(get_logger(), "Streaming from %s", dev.c_str());
+  const bool infrared = stream_mode_ == StreamMode::kInfrared;
+  RCLCPP_INFO(
+    get_logger(), "Streaming %s from %s",
+    infrared ? "infrared and 1920x1080 colour" : "depth and 640x480 colour", dev.c_str());
+  stale_buffers_ = infrared ? kStaleInfraredBuffers : 0;
+  last_ir_us_ = 0;
+  ir_clock_.reset();
   controls_.clear();
   for (auto & c : cap.query_controls()) {
     const auto id = c.id;
@@ -533,20 +621,27 @@ void Hp60cNode::on_connect(V4l2Capture & cap, const std::string & dev)
   if (!controls_declared_) {
     declare_control_parameters(cap);
   }
-  // A re-plugged camera starts from its power-on settings: write them all.
-  written_.clear();
-  refused_.clear();
+  if (!switched) {
+    // A re-plugged camera starts from its power-on settings: write them all.
+    written_.clear();
+    refused_.clear();
+  }
   ae_active_ = false;
   last_sequence_.reset();
   frames_since_sample_ = 0;
   settings_dirty_ = false;
   apply_settings(cap);
   update_stats(
-    [&dev](Stats & s) {
+    [&dev, infrared, switched](Stats & s) {
       s.device = dev;
+      s.stream_mode = infrared ? "infrared" : "depth";
       s.streaming = true;
       s.error.clear();
-      ++s.connects;
+      if (switched) {
+        s.switched_at = std::chrono::steady_clock::now();
+      } else {
+        ++s.connects;
+      }
     });
 }
 
@@ -776,7 +871,8 @@ rclcpp::Time Hp60cNode::capture_stamp(const CapturedFrame & frame)
   return arrival - rclcpp::Duration::from_nanoseconds(age);
 }
 
-void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
+// Frames the camera sent that never reached us, by uvcvideo's counter.
+std::uint64_t Hp60cNode::count_lost(const CapturedFrame & frame)
 {
   std::uint64_t lost = 0;
   if (last_sequence_) {
@@ -786,7 +882,12 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
     }
   }
   last_sequence_ = frame.sequence;
+  return lost;
+}
 
+void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
+{
+  const std::uint64_t lost = count_lost(frame);
   FrameView f;
   try {
     f = parse_frame(frame.data, frame.size);
@@ -806,76 +907,15 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
       ++s.frames;
       s.host_dropped += lost;
     });
+  if (!calib_) {
+    calib_ = f.calib;
+  }
   if (publish_tf_ && !tf_sent_) {
     publish_static_tf(&f.calib, stamp);
     tf_sent_ = true;
   }
 
-  const bool want_jpeg = color_jpeg_pub_->get_subscription_count() > 0;
-  const bool want_rgb = color_pub_->get_subscription_count() > 0;
-  if (digital_mode_ == DigitalMode::kAuto) {
-    // On every frame, subscribed or not, so that the first picture a
-    // subscriber gets is already at the right gain.
-    if (const auto * luma = colour_.small_luma(f.jpeg, f.jpeg_len)) {
-      DigitalSettings s = digital_;
-      s.gain = auto_gain_.update(
-        LumaHistogram(luma->data(), luma->size()), s.gamma, auto_gain_params_);
-      if (!(s == adjust_.settings())) {
-        adjust_.set(s);
-        update_stats([&s](Stats & st) {st.digital_gain = s.gain;});
-      }
-    }
-  }
-  // Brightening (color.digital.*) works on the decoded picture. While it
-  // changes anything, the compressed topic is encoded from that picture
-  // rather than being the camera's own JPEG, so both topics show the same.
-  const bool changing = !adjust_.identity();
-  std::unique_ptr<Image> rgb_msg;
-  const std::uint8_t * rgb = nullptr;
-  if (want_rgb || (want_jpeg && changing)) {
-    const std::size_t pixels = static_cast<std::size_t>(kWidth) * kHeight;
-    std::uint8_t * dst = nullptr;
-    if (want_rgb) {
-      rgb_msg = std::make_unique<Image>();
-      rgb_msg->header.stamp = stamp;
-      rgb_msg->header.frame_id = color_frame_;
-      rgb_msg->width = kWidth;
-      rgb_msg->height = kHeight;
-      rgb_msg->encoding = "rgb8";
-      rgb_msg->step = kWidth * 3;
-      rgb_msg->data.resize(pixels * 3);
-      dst = rgb_msg->data.data();
-    } else {
-      rgb_scratch_.resize(pixels * 3);
-      dst = rgb_scratch_.data();
-    }
-    if (colour_.decode_rgb(f.jpeg, f.jpeg_len, dst)) {
-      adjust_.apply(dst, pixels);
-      rgb = dst;
-    } else {
-      rgb_msg.reset();
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", colour_.error().c_str());
-    }
-  }
-  if (want_jpeg && (rgb || !changing)) {
-    auto msg = std::make_unique<CompressedImage>();
-    msg->header.stamp = stamp;
-    msg->header.frame_id = color_frame_;
-    msg->format = "jpeg";
-    if (changing ? colour_.encode_jpeg(rgb, jpeg_quality_, msg->data) :
-      colour_.upright_jpeg(f.jpeg, f.jpeg_len, msg->data))
-    {
-      color_jpeg_pub_->publish(std::move(msg));
-    } else {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000, "JPEG %s failed: %s", changing ? "encode" : "flip",
-        colour_.error().c_str());
-    }
-  }
-  if (rgb_msg) {
-    color_pub_->publish(std::move(rgb_msg));
-  }
+  publish_colour(f.jpeg, f.jpeg_len, Stored::kBottomUp, stamp);
   publish_info(color_info_pub_, f.calib.colour, color_frame_, stamp);
 
   DepthOut o;
@@ -905,19 +945,205 @@ void Hp60cNode::on_frame(V4l2Capture & cap, const CapturedFrame & frame)
   }
   publish_info(aligned_info_pub_, f.calib.colour, color_frame_, stamp);
 
-  // Exposure work last, so it never delays the images.
+  exposure_work(cap, f.jpeg, f.jpeg_len);
+}
+
+// A buffer of the infrared mode: the 1920x1080 colour picture, new in every
+// buffer, and two infrared pictures, new in some.
+void Hp60cNode::on_raw_frame(V4l2Capture & cap, const CapturedFrame & frame)
+{
+  const std::uint64_t lost = count_lost(frame);
+  if (stale_buffers_ > 0) {
+    --stale_buffers_;
+    update_stats([lost](Stats & s) {s.host_dropped += lost;});
+    return;
+  }
+  RawFrameView f;
+  try {
+    f = parse_raw_frame(frame.data, frame.size);
+  } catch (const FormatError & e) {
+    update_stats(
+      [lost](Stats & s) {
+        ++s.bad_frames;
+        s.host_dropped += lost;
+      });
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Dropping frame: %s", e.what());
+    return;
+  }
+  const rclcpp::Time stamp = capture_stamp(frame);
+  rate_->tick();
+  update_stats(
+    [lost](Stats & s) {
+      ++s.frames;
+      s.host_dropped += lost;
+    });
+  if (publish_tf_ && !tf_sent_ && calib_) {
+    publish_static_tf(&*calib_, stamp);
+    tf_sent_ = true;
+  }
+
+  publish_colour(f.jpeg, f.jpeg_len, Stored::kTransposed, stamp);
+  if (calib_) {
+    publish_info(
+      color_info_pub_, big_colour_intrinsics(calib_->colour), color_frame_, stamp, kBigWidth,
+      kBigHeight);
+  }
+  publish_infrared(f, stamp);
+
+  exposure_work(cap, f.jpeg, f.jpeg_len);
+}
+
+// The colour topics, from the camera's JPEG in either mode.
+void Hp60cNode::publish_colour(
+  const std::uint8_t * jpeg, std::size_t len, Stored stored, const rclcpp::Time & stamp)
+{
+  const bool big = stored == Stored::kTransposed;
+  const int width = big ? kBigWidth : kWidth;
+  const int height = big ? kBigHeight : kHeight;
+  const bool want_jpeg = color_jpeg_pub_->get_subscription_count() > 0;
+  const bool want_rgb = color_pub_->get_subscription_count() > 0;
+  if (digital_mode_ == DigitalMode::kAuto) {
+    // On every frame, subscribed or not, so that the first picture a
+    // subscriber gets is already at the right gain.
+    if (const auto * luma = colour_.small_luma(jpeg, len)) {
+      DigitalSettings s = digital_;
+      s.gain = auto_gain_.update(
+        LumaHistogram(luma->data(), luma->size()), s.gamma, auto_gain_params_);
+      if (!(s == adjust_.settings())) {
+        adjust_.set(s);
+        update_stats([&s](Stats & st) {st.digital_gain = s.gain;});
+      }
+    }
+  }
+  if (!want_jpeg && !want_rgb) {
+    return;
+  }
+  // Brightening (color.digital.*) works on the decoded picture. While it
+  // changes anything, the compressed topic is encoded from that picture
+  // rather than being the camera's own JPEG, so both topics show the same.
+  const bool changing = !adjust_.identity();
+  // The big picture is turned upright as a JPEG first: that is what the
+  // compressed topic carries, and decoding it then needs no second pass to
+  // transpose six megabytes of pixels.
+  if (big && !colour_.upright_jpeg(jpeg, len, upright_jpeg_, stored)) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000, "JPEG transpose failed: %s", colour_.error().c_str());
+    return;
+  }
+  std::unique_ptr<Image> rgb_msg;
+  const std::uint8_t * rgb = nullptr;
+  if (want_rgb || (want_jpeg && changing)) {
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+    std::uint8_t * dst = nullptr;
+    if (want_rgb) {
+      rgb_msg = std::make_unique<Image>();
+      rgb_msg->header.stamp = stamp;
+      rgb_msg->header.frame_id = color_frame_;
+      rgb_msg->width = static_cast<std::uint32_t>(width);
+      rgb_msg->height = static_cast<std::uint32_t>(height);
+      rgb_msg->encoding = "rgb8";
+      rgb_msg->step = static_cast<std::uint32_t>(width) * 3;
+      rgb_msg->data.resize(pixels * 3);
+      dst = rgb_msg->data.data();
+    } else {
+      rgb_scratch_.resize(pixels * 3);
+      dst = rgb_scratch_.data();
+    }
+    const bool decoded = big ?
+      colour_.decode_upright(upright_jpeg_.data(), upright_jpeg_.size(), width, height, dst) :
+      colour_.decode_rgb(jpeg, len, dst);
+    if (decoded) {
+      adjust_.apply(dst, pixels);
+      rgb = dst;
+    } else {
+      rgb_msg.reset();
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "JPEG decode failed: %s", colour_.error().c_str());
+    }
+  }
+  if (want_jpeg && (rgb || !changing)) {
+    auto msg = std::make_unique<CompressedImage>();
+    msg->header.stamp = stamp;
+    msg->header.frame_id = color_frame_;
+    msg->format = "jpeg";
+    bool ok = true;
+    if (changing) {
+      ok = colour_.encode_jpeg(rgb, width, height, jpeg_quality_, msg->data);
+    } else if (big) {
+      msg->data = upright_jpeg_;
+    } else {
+      ok = colour_.upright_jpeg(jpeg, len, msg->data);
+    }
+    if (ok) {
+      color_jpeg_pub_->publish(std::move(msg));
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "JPEG %s failed: %s", changing ? "encode" : "flip",
+        colour_.error().c_str());
+    }
+  }
+  if (rgb_msg) {
+    color_pub_->publish(std::move(rgb_msg));
+  }
+}
+
+// The infrared pictures of a buffer that have not gone out yet, earlier one
+// first. Their stamps come from the camera's own times for them, put on the
+// node's clock (device_clock.hpp), so the two of a pair keep their spacing
+// and a picture is not stamped with the wait for the buffer that brought it.
+void Hp60cNode::publish_infrared(const RawFrameView & f, const rclcpp::Time & stamp)
+{
+  std::array<const InfraredView *, 2> pictures{&f.infrared[0], &f.infrared[1]};
+  if (pictures[1]->device_stamp_us < pictures[0]->device_stamp_us) {
+    std::swap(pictures[0], pictures[1]);
+  }
+  const auto is_new = [this](std::uint64_t us) {
+      return us != 0 && (us > last_ir_us_ || last_ir_us_ - us > kClockRestartUs);
+    };
+  const std::uint64_t latest = pictures[1]->device_stamp_us;
+  if (!is_new(latest)) {
+    return;   // the same pair as in the buffer before
+  }
+  ir_clock_.observe(latest, stamp.nanoseconds());
+  std::uint64_t published = 0;
+  for (const InfraredView * p : pictures) {
+    if (!is_new(p->device_stamp_us)) {
+      continue;
+    }
+    const std::int64_t ns = ir_clock_.to_host_ns(p->device_stamp_us);
+    const rclcpp::Time ir_stamp = ns > 0 ? rclcpp::Time(ns, stamp.get_clock_type()) : stamp;
+    if (ir_pub_->get_subscription_count() > 0) {
+      auto msg = mono16(depth_frame_, ir_stamp);
+      msg->encoding = "mono16";
+      if (!infrared_upright(p->raw, pixels(msg))) {
+        continue;   // not a picture: old data at the start of a stream
+      }
+      ir_pub_->publish(std::move(msg));
+    }
+    if (calib_) {
+      publish_info(ir_info_pub_, calib_->depth, depth_frame_, ir_stamp);
+    }
+    ++published;
+  }
+  last_ir_us_ = latest;
+  update_stats([published](Stats & s) {s.infrared_pictures += published;});
+}
+
+// Exposure work, after the images so that it never delays them.
+void Hp60cNode::exposure_work(V4l2Capture & cap, const std::uint8_t * jpeg, std::size_t len)
+{
   if (ae_active_) {
-    run_software_ae(cap, f);
+    run_software_ae(cap, jpeg, len);
   } else if (++frames_since_sample_ >= kSampleEvery) {
     frames_since_sample_ = 0;
     sample_exposure(cap);
   }
 }
 
-void Hp60cNode::run_software_ae(V4l2Capture & cap, const FrameView & f)
+void Hp60cNode::run_software_ae(V4l2Capture & cap, const std::uint8_t * jpeg, std::size_t len)
 {
   double luma = 0.0;
-  if (!colour_.mean_luma(f.jpeg, f.jpeg_len, luma)) {
+  if (!colour_.mean_luma(jpeg, len, luma)) {
     return;
   }
   if (ae_.update(luma)) {
@@ -1031,12 +1257,12 @@ std::unique_ptr<sensor_msgs::msg::Image> Hp60cNode::mono16(
 
 void Hp60cNode::publish_info(
   const rclcpp::Publisher<CameraInfo>::SharedPtr & pub, const Intrinsics & k,
-  const std::string & frame, const rclcpp::Time & stamp)
+  const std::string & frame, const rclcpp::Time & stamp, int width, int height)
 {
   if (pub->get_subscription_count() == 0) {
     return;
   }
-  auto msg = std::make_unique<CameraInfo>(make_info(k, frame));
+  auto msg = std::make_unique<CameraInfo>(make_info(k, frame, width, height));
   msg->header.stamp = stamp;
   pub->publish(std::move(msg));
 }
@@ -1098,8 +1324,20 @@ void Hp60cNode::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   } else {
     stat.summary(DiagnosticStatus::ERROR, s.error.empty() ? "Not connected" : s.error);
   }
+  // The frame-rate check runs after this one, on the same thread: give it the
+  // range that goes with what the camera is streaming. It averages over ten
+  // seconds, so for that long after a change of mode either rate is right.
+  const bool infrared = s.stream_mode == "infrared";
+  const bool settling =
+    std::chrono::steady_clock::now() - s.switched_at < std::chrono::seconds(12);
+  min_rate_ = infrared || settling ? 7.0 : 15.0;
+  max_rate_ = infrared && !settling ? 12.0 : 30.0;
   stat.add("Device", s.device.empty() ? "(none)" : s.device);
+  stat.add("Stream mode", s.stream_mode);
   stat.add("Frames", s.frames);
+  if (infrared) {
+    stat.add("Infrared pictures", s.infrared_pictures);
+  }
   stat.add("Frames lost on the host", s.host_dropped);
   stat.add("Malformed frames", s.bad_frames);
   stat.add("Connections", s.connects);

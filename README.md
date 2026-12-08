@@ -27,6 +27,7 @@ ros2 launch hp60c_driver hp60c.launch.py            # namespace /hp60c
 ros2 launch hp60c_driver hp60c.launch.py params_file:=my_hp60c.yaml
 ros2 param set /hp60c/hp60c color.exposure_mode software   # driver AE + auto gain
 ros2 param set /hp60c/hp60c color.digital.mode auto        # brighten a dim picture
+ros2 param set /hp60c/hp60c stream_mode infrared            # infrared instead of depth
 ros2 param describe /hp60c/hp60c color.gain                 # the camera's range
 ```
 
@@ -34,12 +35,13 @@ Topics, each computed only while someone subscribes:
 
 | Topic | Type | Notes |
 |---|---|---|
-| `color/image_raw` | Image `rgb8` 640x480 | JPEG decoded with libturbojpeg, turned upright |
+| `color/image_raw` | Image `rgb8` 640x480 | JPEG decoded with libturbojpeg, turned upright; 1920x1080 in infrared mode |
 | `color/image_raw/compressed` | CompressedImage `jpeg` | the camera's own JPEG with its rows reversed, losslessly and without decoding to pixels (about 10% of an Orin Nano core); re-encoded while digital brightening changes the picture |
 | `depth/image_raw` | Image `16UC1`, mm | depth camera frame |
 | `aligned_depth_to_color/image_raw` | Image `16UC1`, mm | registered to the colour camera |
 | `depth/image_filtered` | Image `16UC1`, mm | `depth/image_raw`, noise-filtered |
 | `aligned_depth_to_color/image_filtered` | Image `16UC1`, mm | filtered, then registered |
+| `ir/image_raw` | Image `mono16` 640x480 | the infrared camera's picture; in infrared mode only, where there is no depth (below) |
 | `*/camera_info` | CameraInfo | from the per-unit calibration in the stream |
 | `/tf_static` | | `hp60c_color_optical_frame` → `hp60c_depth_optical_frame` (and optionally `base_frame_id` → colour) |
 | `/diagnostics` | DiagnosticArray | connection, frame rate, lost frames, exposure/gain |
@@ -55,6 +57,7 @@ Every parameter carries a description and its valid range (`ros2 param describe`
 | `publish_tf` | `true` | |
 | `best_effort` | `false` | see QoS below |
 | `use_cuda` | `true` | |
+| `stream_mode` | `depth` | `depth` or `infrared`: what the camera streams; below |
 | `filter.*` | | depth filter, below; changeable at runtime |
 | `color.exposure_mode` | `auto` | `auto`, `manual` or `software`; below |
 | `color.software_ae.*` | | the driver's auto exposure + auto gain; below |
@@ -64,6 +67,41 @@ Every parameter carries a description and its valid range (`ros2 param describe`
 
 The first six are read-only (fixed at startup); `ros2 param set` on them is refused
 rather than silently ignored. Everything else applies at runtime.
+
+**Infrared instead of depth (`stream_mode`).** The camera sends either depth or
+its infrared camera's pictures, never both. `stream_mode` chooses, at startup
+or at runtime; a change restarts the stream, which takes about 2 s.
+
+- `depth` (the default): everything in the table above except `ir/`.
+- `infrared`: `ir/image_raw` and `ir/camera_info`, and the colour topics at
+  1920x1080. The depth topics stay silent.
+
+The infrared picture is what the depth camera sees: the scene lit by the
+camera's own dot projector, so it does not depend on the room's light. It is
+640x480 `mono16` holding the camera's 10-bit values in the top bits (0 to
+65472, so a viewer scales it as it stands), in the depth camera's frame and on
+the depth image's pixel grid, with the depth intrinsics in `ir/camera_info`. A
+surface 0.1 m away saturates it. About 8 pictures a second arrive, unevenly:
+the camera sends them two at a time and has new ones in only some of its
+buffers, so pictures 40 ms apart are followed by a gap of 0.2 to 0.4 s. Each
+is stamped from the camera's own time for it, so the stamps show that spacing.
+
+The colour picture in this mode is 1920x1080, about 10 a second. It is the
+same view as the 640x480 one, stretched to 16:9, and exposed the same: no
+brighter in the dark. `color/camera_info` carries the calibration scaled to
+match (3 times across, 2.25 times down). The compressed topic is the camera's
+JPEG turned upright without decoding, which makes it a 4:4:0 JPEG.
+
+The infrared stream carries no calibration. The node keeps the one the depth
+stream gave it, and when it starts in infrared mode it runs the depth stream
+for a moment first to read it (about 2 s more).
+
+Measured on the Orin Nano (Jazzy, 2026-12-06), in percent of a core: nothing
+subscribed 1, `ir/image_raw` 7, the compressed colour topic 28,
+`color/image_raw` 38, all of them with brightening on 55. Turning the big JPEG
+upright takes 20 ms, decoding it 11 ms. A buffer in this mode is 2.6 MB and
+takes a tenth of a second to arrive, so messages are 0.1 to 0.2 s old when
+they are published.
 
 **Depth filtering (on by default; raw always published too).** Raw depth jitters
 ~19 mm frame to frame on a static scene. The `*/image_filtered` topics apply a
@@ -228,9 +266,11 @@ The camera itself emits ~24.8 fps. About 1 frame in 5 is lost below the driver
   simulated cameras, and run end to end against an emulated UVC device. The
   HP60C turned out to offer none of them (above).
 - **Digital brightening**: unit-tested, and run on the HP60C.
+- **Infrared mode** (`stream_mode: infrared`): unit-tested, and run on the
+  HP60C, switching both ways at runtime and starting in either mode.
 - **The camera's other video modes** are described in `docs/FRAME_FORMAT.md`:
-  two with a smaller depth image, and one that carries infrared pictures and a
-  1920x1080 colour picture instead of depth. The node uses none of them yet.
+  the one the infrared mode uses, and two with a smaller depth image, which
+  the node does not use.
 
 Next: move the depth filter onto the GPU too. JPEG decode stays on the CPU: the Orin Nano
 has no hardware JPEG engine, and nvJPEG would still Huffman-decode on the CPU.

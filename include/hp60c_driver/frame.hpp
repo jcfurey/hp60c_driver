@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Parsing of the HP60C 640x642 composite MJPG buffer. Pure C++, no ROS, so it
-// can be unit-tested without a camera. The format is specified in
-// docs/FRAME_FORMAT.md; section references below point there.
+// Parsing of the HP60C's composite buffers: the 640x642 MJPG mode (colour and
+// depth) and the 1280x1040 "YUYV" mode (colour and infrared). Pure C++, no
+// ROS, so it can be unit-tested without a camera. The formats are specified
+// in docs/FRAME_FORMAT.md.
 
 #ifndef HP60C_DRIVER__FRAME_HPP_
 #define HP60C_DRIVER__FRAME_HPP_
@@ -82,6 +83,49 @@ void depth_to_mm(const std::uint8_t * depth_raw, std::uint16_t * out);
 // the nearest surface wins. `out` is 640x480 and fully overwritten.
 void register_to_colour(
   const std::uint16_t * depth_mm, const Calibration & calib, std::uint16_t * out);
+
+// ---- The 1280x1040 "YUYV" mode: a 1920x1080 colour picture and two infrared
+// pictures, no depth and no calibration ("The other modes" in the spec).
+
+constexpr int kRawStreamWidth = 1280;    // the mode's nominal size, not a picture's
+constexpr int kRawStreamHeight = 1040;
+constexpr std::size_t kRawBufferBytes =
+  static_cast<std::size_t>(kRawStreamWidth) * kRawStreamHeight * 2;
+constexpr std::size_t kRawJpegSlotBytes = 204800;
+constexpr std::size_t kInfraredBytes = kDepthBytes;   // 480x640 uint16, like depth
+constexpr int kBigWidth = 1920;          // the mode's colour picture, upright
+constexpr int kBigHeight = 1080;
+
+struct InfraredView
+{
+  const std::uint8_t * raw{nullptr};   // kInfraredBytes, stored rotated like depth
+  std::uint64_t device_stamp_us{0};    // the camera's clock
+};
+
+// One parsed buffer of that mode. Views point into the caller's buffer.
+struct RawFrameView
+{
+  const std::uint8_t * jpeg{nullptr};   // 1080 wide x 1920 tall: the upright picture transposed
+  std::size_t jpeg_len{0};
+  // Two consecutive sensor frames, in the order stored: either may be the
+  // later. They change only in some buffers; the times tell.
+  std::array<InfraredView, 2> infrared;
+};
+
+// Parse one V4L2 buffer of that mode. Throws FormatError if it does not match.
+RawFrameView parse_raw_frame(const std::uint8_t * buf, std::size_t len);
+
+// Upright 640x480 infrared picture from a stored block, on the depth image's
+// pixel grid, with the values as the camera sends them: 10 bits in the top of
+// 16 (0-65472 in steps of 64). Returns false if any value has low bits set:
+// the block is then not a picture (seen in a stream's first buffer) and `out`
+// is not to be used.
+bool infrared_upright(const std::uint8_t * raw, std::uint16_t * out);
+
+// The colour camera's intrinsics for the 1920x1080 picture, given those for
+// the 640x480 one. It is the same field of view on a finer grid: 3 times as
+// many columns and 2.25 times as many rows.
+Intrinsics big_colour_intrinsics(const Intrinsics & k);
 
 // Unit quaternion (x, y, z, w), w >= 0, of a row-major rotation matrix.
 std::array<double, 4> rotation_to_quaternion(const std::array<double, 9> & R);

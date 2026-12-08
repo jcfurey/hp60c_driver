@@ -53,6 +53,7 @@ add_library(hp60c_frame STATIC
   src/colour.cpp
   src/colour_adjust.cpp
   src/depth_filter.cpp
+  src/device_clock.cpp
   src/camera_controls.cpp
   src/auto_exposure.cpp)
 set_target_properties(hp60c_frame PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -108,6 +109,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_colour_adjust hp60c_frame PkgConfig::TURBOJPEG)
   ament_add_gtest(test_depth_filter test/test_depth_filter.cpp)
   target_link_libraries(test_depth_filter hp60c_frame)
+  ament_add_gtest(test_device_clock test/test_device_clock.cpp)
+  target_link_libraries(test_device_clock hp60c_frame)
   ament_add_gtest(test_camera_controls test/test_camera_controls.cpp)
   target_link_libraries(test_camera_controls hp60c_frame)
   ament_add_gtest(test_auto_exposure test/test_auto_exposure.cpp)

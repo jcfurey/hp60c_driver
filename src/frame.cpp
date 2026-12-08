@@ -40,6 +40,13 @@ std::uint32_t read_u32(const std::uint8_t * p)
   return v;
 }
 
+std::uint64_t read_u64(const std::uint8_t * p)
+{
+  std::uint64_t v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+
 double word_f32(const std::uint8_t * prefix, std::size_t word)
 {
   return static_cast<double>(read_f32(prefix + 4 * word));
@@ -132,6 +139,49 @@ void depth_to_mm(const std::uint8_t * depth_raw, std::uint16_t * out)
       out[static_cast<std::size_t>(r) * kWidth + c] = static_cast<std::uint16_t>((v + 8) >> 4);
     }
   }
+}
+
+RawFrameView parse_raw_frame(const std::uint8_t * buf, std::size_t len)
+{
+  if (len < kRawBufferBytes) {
+    throw FormatError("buffer too short: " + std::to_string(len) + " bytes");
+  }
+  RawFrameView f;
+  // The JPEG starts the buffer and must end inside its slot. Nothing in the
+  // buffer says how long it is.
+  f.jpeg = buf;
+  f.jpeg_len = jpeg_end(buf, kRawJpegSlotBytes, 0);
+  // Then, twice: an infrared picture, and a block of the same size that
+  // starts with the picture's time.
+  for (std::size_t k = 0; k < 2; ++k) {
+    const std::uint8_t * picture = buf + kRawJpegSlotBytes + 2 * k * kInfraredBytes;
+    f.infrared[k].raw = picture;
+    f.infrared[k].device_stamp_us = read_u64(picture + kInfraredBytes);
+  }
+  return f;
+}
+
+bool infrared_upright(const std::uint8_t * raw, std::uint16_t * out)
+{
+  // Stored like depth: 640 rows x 480 columns; upright (r, c) = stored (639 - c, r).
+  constexpr int stored_w = kHeight;   // 480
+  unsigned seen = 0;
+  for (int c = 0; c < kWidth; ++c) {
+    const std::uint8_t * row = raw + 2 * static_cast<std::size_t>(kWidth - 1 - c) * stored_w;
+    for (int r = 0; r < kHeight; ++r) {
+      const unsigned v = row[2 * r] | (row[2 * r + 1] << 8);
+      seen |= v;
+      out[static_cast<std::size_t>(r) * kWidth + c] = static_cast<std::uint16_t>(v);
+    }
+  }
+  return (seen & 0x3F) == 0;
+}
+
+Intrinsics big_colour_intrinsics(const Intrinsics & k)
+{
+  const double sx = static_cast<double>(kBigWidth) / kWidth;     // 3
+  const double sy = static_cast<double>(kBigHeight) / kHeight;   // 2.25
+  return {k.fx * sx, k.fy * sy, k.cx * sx, k.cy * sy};
 }
 
 void register_to_colour(

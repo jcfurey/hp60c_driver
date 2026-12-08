@@ -22,10 +22,15 @@
 //   aligned_depth_to_color/image_raw  16UC1 mm, registered to the colour camera
 //   depth/image_filtered              the two depth streams again, noise-filtered
 //   aligned_depth_to_color/image_filtered  (temporal + spatial; filter.* params)
+//   ir/image_raw                      mono16, the infrared camera's picture
 //   */camera_info                     from the per-unit calibration in the stream
 //
 // plus a static TF colour optical frame -> depth optical frame (and optionally
 // base_frame_id -> colour optical frame), and /diagnostics.
+//
+// The camera sends either depth or infrared. stream_mode chooses: depth (the
+// default) gives everything above but ir/, with colour at 640x480; infrared
+// gives ir/ and colour at 1920x1080, and no depth.
 //
 // The camera's UVC image controls (exposure, gain, white balance, ...) are
 // parameters under color.*, declared when the camera first connects, with the
@@ -40,6 +45,7 @@
 #define HP60C_DRIVER__HP60C_NODE_HPP_
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -58,6 +64,7 @@
 #include "hp60c_driver/colour.hpp"
 #include "hp60c_driver/colour_adjust.hpp"
 #include "hp60c_driver/depth_filter.hpp"
+#include "hp60c_driver/device_clock.hpp"
 #include "hp60c_driver/frame.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
@@ -92,6 +99,9 @@ private:
   struct Stats
   {
     std::string device;
+    std::string stream_mode{"depth"};
+    std::chrono::steady_clock::time_point switched_at{};   // last change of it
+    std::uint64_t infrared_pictures{0};
     std::string digital_mode{"disabled"};
     std::optional<double> digital_gain;   // while brightening
     bool streaming{false};
@@ -120,27 +130,39 @@ private:
   rcl_interfaces::msg::SetParametersResult validate_parameters(
     const std::vector<rclcpp::Parameter> & params);
 
+  // What the camera streams (stream_mode).
+  enum class StreamMode {kDepth, kInfrared};
+
   // Worker thread.
   bool running();
   void run();
   template<class Duration>
   void sleep_while_running(Duration d);
-  void on_connect(V4l2Capture & cap, const std::string & dev);
+  StreamMode wanted_stream_mode();
+  void read_calibration(const std::string & dev);
+  void on_connect(V4l2Capture & cap, const std::string & dev, bool switched);
   void apply_settings(V4l2Capture & cap);
   void apply_filter_settings();
   void apply_digital_settings();
   void apply_software_ae_settings(V4l2Capture & cap, bool announce);
   bool write_control(V4l2Capture & cap, std::uint32_t id, std::int64_t value);
   void on_frame(V4l2Capture & cap, const CapturedFrame & frame);
+  void on_raw_frame(V4l2Capture & cap, const CapturedFrame & frame);
+  std::uint64_t count_lost(const CapturedFrame & frame);
+  void exposure_work(V4l2Capture & cap, const std::uint8_t * jpeg, std::size_t len);
+  void publish_colour(
+    const std::uint8_t * jpeg, std::size_t len, Stored stored, const rclcpp::Time & stamp);
+  void publish_infrared(const RawFrameView & f, const rclcpp::Time & stamp);
   rclcpp::Time capture_stamp(const CapturedFrame & frame);
-  void run_software_ae(V4l2Capture & cap, const FrameView & f);
+  void run_software_ae(V4l2Capture & cap, const std::uint8_t * jpeg, std::size_t len);
   void sample_exposure(V4l2Capture & cap);
   void compute_depth(const FrameView & f, DepthOut & o);
   void run_filter(const FrameView & f, const std::uint16_t * mm, DepthOut & o);
   std::unique_ptr<Image> mono16(const std::string & frame, const rclcpp::Time & stamp);
   void publish_info(
     const rclcpp::Publisher<CameraInfo>::SharedPtr & pub, const Intrinsics & k,
-    const std::string & frame, const rclcpp::Time & stamp);
+    const std::string & frame, const rclcpp::Time & stamp, int width = kWidth,
+    int height = kHeight);
   void publish_static_tf(const Calibration * c, const rclcpp::Time & stamp);
 
   // Diagnostics.
@@ -160,14 +182,23 @@ private:
   bool publish_tf_{true};
 
   rclcpp::Publisher<Image>::SharedPtr color_pub_, depth_pub_, aligned_pub_;
-  rclcpp::Publisher<Image>::SharedPtr depth_filtered_pub_, aligned_filtered_pub_;
+  rclcpp::Publisher<Image>::SharedPtr depth_filtered_pub_, aligned_filtered_pub_, ir_pub_;
   rclcpp::Publisher<CompressedImage>::SharedPtr color_jpeg_pub_;
   rclcpp::Publisher<CameraInfo>::SharedPtr color_info_pub_, depth_info_pub_, aligned_info_pub_;
+  rclcpp::Publisher<CameraInfo>::SharedPtr ir_info_pub_;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf_static_pub_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr on_set_handle_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_handle_;
 
   // Worker-thread state.
+  StreamMode stream_mode_{StreamMode::kDepth};
+  // The calibration comes with every depth-mode frame and with no infrared
+  // one, so the last one seen is kept.
+  std::optional<Calibration> calib_;
+  int stale_buffers_{0};            // still to discard at the start of a stream
+  std::uint64_t last_ir_us_{0};     // camera time of the last infrared picture out
+  DeviceClock ir_clock_;
+  std::vector<std::uint8_t> upright_jpeg_;
   ColourCodec colour_;
   // Brightening on the decoded picture (color.digital.*).
   enum class DigitalMode {kDisabled, kManual, kAuto};

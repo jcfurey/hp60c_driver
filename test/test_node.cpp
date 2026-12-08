@@ -72,7 +72,8 @@ TEST_F(NodeTest, DeclaresDescribedParameters)
     EXPECT_FALSE(d.description.empty()) << name;
     EXPECT_TRUE(d.read_only) << name;
   }
-  for (const char * name : {"filter.enabled", "filter.temporal", "filter.temporal_alpha",
+  for (const char * name : {"stream_mode", "filter.enabled", "filter.temporal",
+      "filter.temporal_alpha",
       "filter.temporal_reset_fraction", "filter.spatial", "color.exposure_mode",
       "color.software_ae.target_brightness", "color.software_ae.tolerance",
       "color.software_ae.min_exposure_us", "color.software_ae.max_exposure_us",
@@ -88,6 +89,30 @@ TEST_F(NodeTest, DeclaresDescribedParameters)
   // Standard QoS overrides on the image topics.
   EXPECT_TRUE(node->has_parameter("qos_overrides./color/image_raw.publisher.reliability"));
   EXPECT_TRUE(node->has_parameter("qos_overrides./depth/image_raw.publisher.depth"));
+  EXPECT_TRUE(node->has_parameter("qos_overrides./ir/image_raw.publisher.depth"));
+}
+
+TEST_F(NodeTest, ValidatesStreamMode)
+{
+  const auto node = make();
+  EXPECT_EQ(node->get_parameter("stream_mode").as_string(), "depth");
+  EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("stream_mode", "infrared")).successful);
+  const auto bad = node->set_parameter(rclcpp::Parameter("stream_mode", "both"));
+  EXPECT_FALSE(bad.successful);
+  EXPECT_NE(bad.reason.find("depth or infrared"), std::string::npos);
+  EXPECT_EQ(node->get_parameter("stream_mode").as_string(), "infrared");
+  EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("stream_mode", "depth")).successful);
+  EXPECT_THROW(make({rclcpp::Parameter("stream_mode", "both")}), std::exception);
+}
+
+TEST_F(NodeTest, StartsInInfraredModeWithoutACamera)
+{
+  // It cannot read the calibration, keeps retrying, and still stops at once.
+  auto node = make({rclcpp::Parameter("stream_mode", "infrared")});
+  std::this_thread::sleep_for(300ms);
+  const auto start = std::chrono::steady_clock::now();
+  node.reset();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
 }
 
 TEST_F(NodeTest, StaticParametersAreReadOnly)
