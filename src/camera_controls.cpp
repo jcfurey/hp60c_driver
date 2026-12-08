@@ -145,6 +145,15 @@ std::optional<std::int64_t> exposure_auto_value(ExposureMode mode, const Control
   return std::nullopt;
 }
 
+bool exposure_settable(const ControlInfo * exposure_auto, const ControlInfo * exposure_absolute)
+{
+  if (!exposure_absolute || exposure_absolute->read_only()) {
+    return false;
+  }
+  // No mode control: the exposure time is always the camera's to be told.
+  return !exposure_auto || exposure_auto_value(ExposureMode::kManual, *exposure_auto).has_value();
+}
+
 std::string describe(const ControlInfo & c, std::optional<std::int64_t> current)
 {
   char head[96];

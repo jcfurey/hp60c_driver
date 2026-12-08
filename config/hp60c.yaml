@@ -15,6 +15,8 @@
       spatial: true
 
     color:
+      # The HP60C can only do auto: it has no gain, and its exposure time cannot
+      # be set (README, "What the HP60C offers"). The rest is for a camera that can.
       # auto:     the camera's own auto exposure (the camera's default)
       # manual:   color.exposure_us and color.gain as set below
       # software: the driver's auto exposure + auto gain, within these limits

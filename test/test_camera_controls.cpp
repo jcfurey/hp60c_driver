@@ -72,6 +72,27 @@ TEST(CameraControls, AutoPrefersAperturePriority)
   EXPECT_FALSE(hp::exposure_auto_value(hp::ExposureMode::kManual, auto_only));
 }
 
+TEST(CameraControls, ExposureIsSettableOnlyWithAManualMode)
+{
+  hp::ControlInfo time;
+  time.id = V4L2_CID_EXPOSURE_ABSOLUTE;
+  time.type = V4L2_CTRL_TYPE_INTEGER;
+
+  const auto uvc = exposure_menu({V4L2_EXPOSURE_MANUAL, V4L2_EXPOSURE_APERTURE_PRIORITY});
+  EXPECT_TRUE(hp::exposure_settable(&uvc, &time));
+  EXPECT_TRUE(hp::exposure_settable(nullptr, &time));    // no mode switch at all
+  EXPECT_FALSE(hp::exposure_settable(&uvc, nullptr));    // no exposure time
+
+  // The HP60C: Auto and Shutter Priority, and the kernel wants Manual.
+  const auto hp60c = exposure_menu({V4L2_EXPOSURE_AUTO, V4L2_EXPOSURE_SHUTTER_PRIORITY});
+  EXPECT_FALSE(hp::exposure_settable(&hp60c, &time));
+  EXPECT_EQ(hp::exposure_auto_value(hp::ExposureMode::kAuto, hp60c), V4L2_EXPOSURE_AUTO);
+  EXPECT_FALSE(hp::exposure_auto_value(hp::ExposureMode::kManual, hp60c));
+
+  time.flags = V4L2_CTRL_FLAG_READ_ONLY;
+  EXPECT_FALSE(hp::exposure_settable(&uvc, &time));
+}
+
 TEST(CameraControls, SpecsAreUniqueAndSwitchesComeFirst)
 {
   std::set<std::uint32_t> ids;

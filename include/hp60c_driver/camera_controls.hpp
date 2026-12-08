@@ -102,6 +102,13 @@ std::vector<std::uint32_t> controls_gated_by(std::uint32_t switch_id);
 // and software both need the camera's manual mode.
 std::optional<std::int64_t> exposure_auto_value(ExposureMode mode, const ControlInfo & c);
 
+// Whether the driver can set the camera's exposure time. Pass nullptr for a
+// control the camera does not have. The kernel's UVC driver accepts an
+// exposure time only while the camera is in its Manual mode, so a camera whose
+// modes do not include one cannot be driven: the HP60C offers Auto and Shutter
+// Priority only (and ignores the exposure time it is sent, see the README).
+bool exposure_settable(const ControlInfo * exposure_auto, const ControlInfo * exposure_absolute);
+
 // One human-readable line for the startup log, e.g.
 // "Gain [0x00980913]: int 0..100 step 1, default 32 (current 32)".
 std::string describe(const ControlInfo & c, std::optional<std::int64_t> current);

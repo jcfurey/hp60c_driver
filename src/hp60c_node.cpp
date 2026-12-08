@@ -288,6 +288,12 @@ void Hp60cNode::declare_parameters()
 // ranges and its current values as defaults (values given at startup win).
 void Hp60cNode::declare_control_parameters(V4l2Capture & cap)
 {
+  const auto control = [this](std::uint32_t id) -> const ControlInfo * {
+      const auto it = controls_.find(id);
+      return it == controls_.end() ? nullptr : &it->second;
+    };
+  exposure_fixed_ = !exposure_settable(
+    control(exposure_auto_id()), control(exposure_absolute_id()));
   // Log everything the camera offers, exposed or not.
   for (const auto & [id, c] : controls_) {
     std::optional<std::int64_t> cur;
@@ -296,7 +302,9 @@ void Hp60cNode::declare_control_parameters(V4l2Capture & cap)
     } catch (const std::system_error &) {
     }
     const ControlSpec * spec = find_spec(id);
-    const std::string where = spec ? std::string(" -> color.") + spec->param :
+    const bool unusable = spec && exposure_fixed_ && spec->gate == Gate::kManualExposure;
+    const std::string where = unusable ? " (cannot be set)" :
+      spec ? std::string(" -> color.") + spec->param :
       id == exposure_auto_id() ? " -> color.exposure_mode" : " (not exposed)";
     RCLCPP_INFO(get_logger(), "Camera control %s%s", describe(c, cur).c_str(), where.c_str());
   }
@@ -304,7 +312,10 @@ void Hp60cNode::declare_control_parameters(V4l2Capture & cap)
     std::lock_guard<std::mutex> lock(control_params_mutex_);
     for (const auto & spec : control_specs()) {
       const auto it = controls_.find(spec.id);
-      if (it != controls_.end()) {
+      // No parameter for an exposure time that cannot be set.
+      if (it != controls_.end() &&
+        !(exposure_fixed_ && spec.gate == Gate::kManualExposure))
+      {
         control_params_[std::string("color.") + spec.param] = {it->second, spec};
       }
     }
@@ -355,7 +366,11 @@ void Hp60cNode::declare_control_parameters(V4l2Capture & cap)
       control_params_.erase(name);
     }
   }
-  if (!controls_.count(exposure_auto_id())) {
+  if (exposure_fixed_) {
+    RCLCPP_INFO(
+      get_logger(), "This camera's exposure time cannot be set (it has no manual exposure "
+      "mode), so exposure is the camera's own: color.exposure_mode is auto only.");
+  } else if (!controls_.count(exposure_auto_id())) {
     RCLCPP_WARN(
       get_logger(), "The camera reports no exposure mode control: color.exposure_mode "
       "auto leaves exposure to the camera, manual/software need color.exposure_us.");
@@ -376,6 +391,10 @@ rcl_interfaces::msg::SetParametersResult Hp60cNode::validate_parameters(
       {
         r.successful = false;
         r.reason = "color.exposure_mode must be auto, manual or software";
+      } else if (exposure_fixed_ && p.as_string() != "auto") {
+        r.successful = false;
+        r.reason = "this camera's exposure time cannot be set, so color.exposure_mode "
+          "can only be auto";
       }
       continue;
     }
@@ -496,10 +515,19 @@ void Hp60cNode::apply_settings(V4l2Capture & cap)
 {
   apply_filter_settings();
 
-  const auto mode = parse_exposure_mode(get_parameter("color.exposure_mode").as_string())
+  auto mode = parse_exposure_mode(get_parameter("color.exposure_mode").as_string())
     .value_or(ExposureMode::kAuto);
+  const bool refused = exposure_fixed_ && mode != ExposureMode::kAuto;
+  if (refused) {
+    mode = ExposureMode::kAuto;   // asked for before the camera was known
+  }
   // Report on a change of mode or a fresh connection, not on every parameter set.
   const bool announce = mode != exposure_mode_ || written_.empty();
+  if (announce && refused) {
+    RCLCPP_WARN(
+      get_logger(), "color.exposure_mode %s is not possible on this camera: its exposure "
+      "time cannot be set. Using auto.", get_parameter("color.exposure_mode").as_string().c_str());
+  }
   if (announce) {
     RCLCPP_INFO(get_logger(), "Exposure mode: %s", to_string(mode));
   }
@@ -797,7 +825,8 @@ void Hp60cNode::sample_exposure(V4l2Capture & cap)
 {
   std::optional<std::int64_t> exposure_us, gain;
   try {
-    if (controls_.count(exposure_absolute_id())) {
+    // A camera that cannot be set reports a number that means nothing.
+    if (!exposure_fixed_ && controls_.count(exposure_absolute_id())) {
       exposure_us = cap.get_control(exposure_absolute_id()) * 100;
     }
     if (controls_.count(gain_id())) {
