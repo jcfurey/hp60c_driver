@@ -15,6 +15,14 @@
     # Changing it at runtime restarts the stream, which takes about 2 s.
     stream_mode: depth
 
+    # V4L2 buffers (2-32) the camera's frames wait in while the node is held up,
+    # for instance by a publish() that blocks while a subscriber's process
+    # exits. Once all are full, frames are lost ("Frames lost on the host" in
+    # /diagnostics). 16 ride out about half a second. A node that cannot keep up
+    # at all then runs that far behind before it loses frames, so use fewer if
+    # fresh pictures matter more than complete ones. Set at startup only.
+    capture_buffers: 16
+
     filter:
       temporal: true
       temporal_alpha: 0.4             # weight of the newest frame

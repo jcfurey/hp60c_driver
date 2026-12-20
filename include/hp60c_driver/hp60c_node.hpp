@@ -180,6 +180,7 @@ private:
   std::string depth_frame_;
   std::string base_frame_;
   bool publish_tf_{true};
+  unsigned capture_buffers_{16};
 
   rclcpp::Publisher<Image>::SharedPtr color_pub_, depth_pub_, aligned_pub_;
   rclcpp::Publisher<Image>::SharedPtr depth_filtered_pub_, aligned_filtered_pub_, ir_pub_;
