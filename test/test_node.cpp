@@ -65,7 +65,7 @@ TEST_F(NodeTest, DeclaresDescribedParameters)
 {
   const auto node = make();
   for (const char * name : {"device", "color_frame_id", "depth_frame_id", "base_frame_id",
-      "publish_tf", "best_effort", "use_cuda"})
+      "publish_tf", "best_effort", "use_cuda", "capture_buffers"})
   {
     ASSERT_TRUE(node->has_parameter(name)) << name;
     const auto d = node->describe_parameter(name);
@@ -160,6 +160,23 @@ TEST_F(NodeTest, RejectsAnInvalidStartupValue)
   EXPECT_THROW(
     make({rclcpp::Parameter("color.exposure_mode", "sometimes")}),
     rclcpp::exceptions::InvalidParameterValueException);
+}
+
+TEST_F(NodeTest, CaptureBuffersAreSetAtStartupWithinTheirRange)
+{
+  EXPECT_EQ(make()->get_parameter("capture_buffers").as_int(), 16);
+  EXPECT_EQ(
+    make({rclcpp::Parameter("capture_buffers", int64_t{4})})
+    ->get_parameter("capture_buffers").as_int(), 4);
+  EXPECT_THROW(
+    make({rclcpp::Parameter("capture_buffers", int64_t{1})}),
+    rclcpp::exceptions::InvalidParameterValueException);
+  EXPECT_THROW(
+    make({rclcpp::Parameter("capture_buffers", int64_t{64})}),
+    rclcpp::exceptions::InvalidParameterValueException);
+  const auto node = make();
+  EXPECT_FALSE(
+    node->set_parameter(rclcpp::Parameter("capture_buffers", int64_t{8})).successful);
 }
 
 TEST_F(NodeTest, RangesAreEnforced)

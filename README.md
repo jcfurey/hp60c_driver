@@ -57,6 +57,7 @@ Every parameter carries a description and its valid range (`ros2 param describe`
 | `publish_tf` | `true` | |
 | `best_effort` | `false` | see QoS below |
 | `use_cuda` | `true` | |
+| `capture_buffers` | `16` | V4L2 buffers (2 to 32) frames wait in while the node is held up; once all are full, frames are lost. 16 ride out about half a second |
 | `stream_mode` | `depth` | `depth` or `infrared`: what the camera streams; below |
 | `filter.*` | | depth filter, below; changeable at runtime |
 | `color.exposure_mode` | `auto` | `auto`, `manual` or `software`; below |
@@ -234,6 +235,22 @@ transport, so `image_transport` subscribers and `republish` work with it. The
 node is an `rclcpp_components` component, reports to `/diagnostics` through
 `diagnostic_updater`, and validates every parameter against its descriptor.
 
+**Riding out stalls (`capture_buffers`).** The capture thread publishes each
+frame itself, so while a `publish()` blocks, the camera's frames wait in the
+V4L2 buffers, and are lost once those are full (`Frames lost on the host` in
+`/diagnostics`). With Fast DDS a `publish()` now and then blocks for a third of
+a second, as another node starts on the same machine or a few seconds later.
+Opening that node's shared-memory port runs a health check
+(`SharedMemGlobal::Port::healthy_check`), and when another process has checked
+the same port a moment earlier, the check sleeps for 333 ms with Fast DDS's
+locks held. `strace` showed exactly that in a subscribing process on the Orin
+Nano (Fast DDS 2.14.7, 2026-12-19); the driver's own stalls are the same
+length, 0.27 to 0.35 s. Fast DDS 3.6.2 still has the sleep; its `master` and
+`3.2.x` branches retry after 1 ms instead. Four buffers held about 0.1 s and
+lost 6 frames per stall. The default of 16 holds about half a second and lost
+none, at the price that a node which cannot keep up at all runs that far
+behind before it loses frames.
+
 The node needs the camera bound to the kernel's `uvcvideo` driver. The vendor
 SDK detaches that. If `/dev/video*` is missing after the vendor driver ran,
 re-plug the camera or re-authorize its USB device.
@@ -268,6 +285,9 @@ The camera itself emits ~24.8 fps. About 1 frame in 5 is lost below the driver
 - **Digital brightening**: unit-tested, and run on the HP60C.
 - **Infrared mode** (`stream_mode: infrared`): unit-tested, and run on the
   HP60C, switching both ways at runtime and starting in either mode.
+- **Capture buffers** (`capture_buffers`): unit-tested, and run on the HP60C.
+  With the process stopped for 0.42 s eight times, 4 buffers lost about 70
+  frames and 16 lost none.
 - **The camera's other video modes** are described in `docs/FRAME_FORMAT.md`:
   the one the infrared mode uses, and two with a smaller depth image, which
   the node does not use.

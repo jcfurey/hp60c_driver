@@ -67,6 +67,9 @@ public:
   // hand the buffer back to the driver. Returns false on timeout.
   bool grab(int timeout_ms, const std::function<void(const CapturedFrame &)> & fn);
 
+  // Buffers the kernel driver granted; it may give fewer than were asked for.
+  unsigned buffer_count() const {return static_cast<unsigned>(buffers_.size());}
+
   // The device's controls, skipping disabled ones and class headings.
   std::vector<ControlInfo> query_controls() const;
   // Current value of a control. Throws std::system_error on failure.

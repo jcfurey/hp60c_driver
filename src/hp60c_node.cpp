@@ -249,6 +249,18 @@ void Hp60cNode::declare_parameters()
   declare_parameter<bool>(
     "use_cuda", true, read_only(
       "Unpack and register depth on the GPU, if built with CUDA and one is usable."));
+  // While the node is held up (a publish() that blocks, a busy machine) the
+  // camera's frames wait in these buffers, all but the one being worked on;
+  // when they are full the next frames are lost. Four held about 0.1 s, and
+  // publish() has been seen to block for 0.35 s when a subscriber's process
+  // exits.
+  auto buffers = int_range(
+    "V4L2 capture buffers. Frames wait in them while the node is held up, and are lost "
+    "once all are full ('Frames lost on the host' in /diagnostics): 16 ride out about "
+    "half a second. Read-only: set it at startup.", 2, 32);
+  buffers.read_only = true;
+  capture_buffers_ = static_cast<unsigned>(
+    declare_parameter<std::int64_t>("capture_buffers", 16, buffers));
 
   auto stream = param_desc(
     "What the camera streams; it sends either depth or infrared. depth: colour at 640x480 "
@@ -553,7 +565,7 @@ void Hp60cNode::run()
       }
       V4l2Capture cap(
         dev, infrared ? kRawStreamWidth : kWidth, infrared ? kRawStreamHeight : kStreamHeight,
-        infrared ? PixelFormat::kYuyv : PixelFormat::kMjpeg);
+        infrared ? PixelFormat::kYuyv : PixelFormat::kMjpeg, capture_buffers_);
       stream_mode_ = mode;
       on_connect(cap, dev, switched);
       switched = false;
@@ -608,8 +620,9 @@ void Hp60cNode::on_connect(V4l2Capture & cap, const std::string & dev, bool swit
 {
   const bool infrared = stream_mode_ == StreamMode::kInfrared;
   RCLCPP_INFO(
-    get_logger(), "Streaming %s from %s",
-    infrared ? "infrared and 1920x1080 colour" : "depth and 640x480 colour", dev.c_str());
+    get_logger(), "Streaming %s from %s (%u capture buffers)",
+    infrared ? "infrared and 1920x1080 colour" : "depth and 640x480 colour", dev.c_str(),
+    cap.buffer_count());
   stale_buffers_ = infrared ? kStaleInfraredBuffers : 0;
   last_ir_us_ = 0;
   ir_clock_.reset();
